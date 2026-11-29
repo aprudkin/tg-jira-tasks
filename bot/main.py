@@ -6,6 +6,7 @@ from aiogram.types import BotCommand
 
 from bot.config import settings
 from bot.handlers import tasks
+from bot.healthcheck import start_health_server
 from bot.middlewares.auth import AuthMiddleware
 from bot.services.notifications import notification_service
 
@@ -60,7 +61,8 @@ async def main() -> None:
 
     logger.info("Starting bot...")
     try:
-        await dp.start_polling(bot)
+        async with await start_health_server():
+            await dp.start_polling(bot)
     finally:
         # Остановка сервиса уведомлений
         await notification_service.stop()

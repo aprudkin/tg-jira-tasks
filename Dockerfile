@@ -21,4 +21,7 @@ RUN groupadd --gid 10001 app \
     && chown app:app /app/data
 USER 10001:10001
 
+HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=3 \
+    CMD ["python", "-m", "bot.healthcheck"]
+
 CMD ["python", "-m", "bot.main"]

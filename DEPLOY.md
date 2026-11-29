@@ -90,9 +90,13 @@ at-least-once согласно ADR-0003. Изменение state schema тре�
 ## Диагностика
 
 ```bash
-ssh nc-bot-01 'sudo -n docker inspect --format "{{.State.Status}} {{.RestartCount}}" tg-jira-bot'
+ssh nc-bot-01 'sudo -n docker inspect --format "{{.State.Status}} {{.State.Health.Status}} {{.RestartCount}}" tg-jira-bot'
 ssh nc-bot-01 'sudo -n docker compose --project-directory /srv/tg-jira-bot -f /srv/tg-jira-bot/docker-compose.nc.yml ps'
 ```
+
+Docker healthcheck проверяет, что event loop бота отвечает на loopback внутри
+контейнера. Порт наружу не публикуется; `healthy` не подтверждает доступность Jira
+или Telegram. Для проверки старта polling используйте startup helper.
 
 Не печатайте `docker exec ... env`, `docker inspect` целиком, state JSON или
 `docker compose config` без `--quiet`: это раскрывает credentials и пользовательские
