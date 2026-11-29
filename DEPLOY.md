@@ -21,8 +21,8 @@
 
 На том же хосте работают `example_bot` и его PostgreSQL. Workflow управляет
 только сервисом `bot`: не выполняет общий `compose down` и не меняет другие
-контейнеры/volumes. Для Jira отдельная сеть с DNS/HTTPS egress; состояние
-уведомлений находится вне синхронизируемого каталога.
+контейнеры/volumes. Состояние уведомлений находится вне синхронизируемого
+каталога.
 
 ## Выполненный перенос
 
@@ -97,6 +97,12 @@ ssh nc-bot-01 'sudo -n docker compose --project-directory /srv/tg-jira-bot -f /s
 Docker healthcheck проверяет, что event loop бота отвечает на loopback внутри
 контейнера. Порт наружу не публикуется; `healthy` не подтверждает доступность Jira
 или Telegram. Для проверки старта polling используйте startup helper.
+
+Если команда застревает на `Loading tasks...`, проверяйте доступ к Jira из
+контейнера: доступ с хоста не проверяет цепочку `forward`. На `nc-bot-01`
+Jira маршрутизируется через `corp-vpn`. Правило `tg-jira Jira HTTPS via corp-vpn`
+в `/etc/nftables.conf` разрешает с `br-tgjira` только TCP/443 на IPv4-адрес Jira.
+Если DNS-адрес Jira изменится, сверьте новый адрес и маршрут перед обновлением правила.
 
 Не печатайте `docker exec ... env`, `docker inspect` целиком, state JSON или
 `docker compose config` без `--quiet`: это раскрывает credentials и пользовательские
