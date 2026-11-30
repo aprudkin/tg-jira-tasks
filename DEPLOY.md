@@ -56,14 +56,19 @@ task deploy
 `task deploy` архивирует только committed HEAD. Allowlist в `scripts/deploy.py`:
 Dockerfile, оба Compose-файла, `.dockerignore`, `pyproject.toml`, `uv.lock`, `bot/`,
 deployment helpers и `.deploy-revision`. Рабочие `.env*`, `runtime.env`, backups,
-state и agent runtime data в payload не попадают. Receiver-side filters допускают
-`rsync --delete` только внутри managed `bot/` и `scripts/`; остальные корневые
-пути защищены. Raw rsync transport использует SSH alias и `sudo -n rsync`.
-Permissions/owner/group существующих файлов и каталога не заменяются Mac UID/GID.
+state и agent runtime data в payload не попадают. `rsync` по SSH alias с
+`sudo -n rsync` загружает каждый запуск в отдельный каталог `.release-<id>` без
+удаления файлов сервера. `deploy:dry` только показывает план копирования.
 
 Удалённые scripts выполняются через `sshai` на `nc-bot-01` с явным sudo wrapper.
 Preflight требует существующие production Compose, runtime.env и ожидаемый volume;
 bootstrap нового хоста не выполняется. Он не печатает интерполированную конфигурацию.
+Удалённая выкладка берёт общий `flock` перед сборкой и удерживает его до конца
+readiness или отката. Если lock уже занят, второй запуск завершается без
+переключения контейнера. Образ собирается из каталога текущего запуска;
+production Compose остаётся по прежнему пути рядом с `runtime.env`.
+Скрипт удаляет свой каталог после завершения. Если загрузка прервалась до
+запуска удалённого скрипта, её каталог может остаться на сервере.
 
 Сборка выполняется отдельным Docker-container BuildKit builder через сеть
 `example-bot-build`: default bridge на хосте отключён. Builder получает 2 GiB /
@@ -71,17 +76,18 @@ bootstrap нового хоста не выполняется. Он не печ�
 
 До остановки bot новый image проверяет конфигурацию без вывода значений.
 После остановки создаётся приватная локальная копия state в
-`/srv/tg-jira-bot/backups/<revision>-<UTC timestamp>/`; проверка совместимости
+`/srv/tg-jira-bot/backups/<revision>-<UTC timestamp>-<id>/`; проверка совместимости
 выполняется на временной копии. One-off state helpers используют network none.
 Затем проверяются runtime UID, writable state path, ровно один контейнер и
 `Run polling for bot` в логах только после его текущего StartedAt. Бюджет — 90 секунд.
 
 ## Откат обновления
 
-Сбой после остановки удаляет неуспешный контейнер. После успешного snapshot
-восстанавливается pre-deploy state, затем предыдущий image; если snapshot не
-завершился, нетронутый state сохраняется. Ошибка restore оставляет bot остановленным,
-не запускает старый image на неопределённом состоянии. Readiness проверяется снова.
+Сбой после остановки удаляет неуспешный контейнер. Если удалить его не удалось
+и Docker не подтверждает его отсутствие, откат не меняет state и не запускает
+старый образ. После успешного snapshot восстанавливается pre-deploy state, затем
+предыдущий image; если snapshot не завершился, нетронутый state сохраняется.
+Ошибка restore оставляет bot остановленным. Readiness проверяется снова.
 
 Восстановление старого cursor может повторно доставить событие: гарантия остаётся
 at-least-once согласно ADR-0003. Изменение state schema требует отдельной проверки

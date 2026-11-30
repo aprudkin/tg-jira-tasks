@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -68,17 +69,14 @@ def test_committed_snapshot_is_allowlisted_and_excludes_worktree_secrets(tmp_pat
     assert (staging / deploy.DEPLOY_METADATA).read_text().strip() == revision
 
 
-@pytest.mark.skipif(not Path("/usr/bin/rsync").exists(), reason="rsync is required")
-def test_rsync_preserves_server_secrets_backups_and_state(tmp_path):
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync is required")
+def test_rsync_uploads_only_to_the_new_release(tmp_path):
     staging = tmp_path / "staging"
     remote = tmp_path / "remote"
     staging.mkdir()
     remote.mkdir()
     (staging / "bot").mkdir()
     (staging / "bot" / "main.py").write_text("new\n")
-    (remote / "bot").mkdir()
-    (remote / "bot" / "main.py").write_text("old\n")
-    (remote / "bot" / "obsolete.py").write_text("delete managed source\n")
 
     protected = {
         ".env": "TOKEN=production\n",
@@ -92,31 +90,67 @@ def test_rsync_preserves_server_secrets_backups_and_state(tmp_path):
         ".pi/runtime.json": "agent runtime\n",
         ".memory/notes.md": "private notes\n",
         "README.md": "unrelated remote documentation\n",
-        "arbitrary/owned-by-another-workflow.txt": "leave alone\n",
+        "arbitrary/owned-by-another-workflow.txt": "leave alone",
+        "bot/main.py": "previous source\n",
+        "docker-compose.nc.yml": "current compose\n",
     }
     for relative, content in protected.items():
         path = remote / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
+    release = remote / ".release-staged"
 
     dry = subprocess.run(
-        deploy.rsync_command(staging, f"{remote}/", dry_run=True, rsync_shell="ssh"),
+        deploy.rsync_command(staging, f"{release}/", dry_run=True, rsync_shell="ssh"),
         check=True,
         text=True,
         stdout=subprocess.PIPE,
     ).stdout
-    assert "bot/obsolete.py" in dry
-    assert not any(relative in dry for relative in protected)
+    assert "bot/main.py" in dry
+    assert not release.exists()
+    assert "deleting" not in dry
 
     subprocess.run(
-        deploy.rsync_command(staging, f"{remote}/", dry_run=False, rsync_shell="ssh"),
+        deploy.rsync_command(staging, f"{release}/", dry_run=False, rsync_shell="ssh"),
         check=True,
         stdout=subprocess.PIPE,
     )
-    assert not (remote / "bot" / "obsolete.py").exists()
-    assert (remote / "bot" / "main.py").read_text() == "new\n"
+    assert (release / "bot" / "main.py").read_text() == "new\n"
     for relative, content in protected.items():
         assert (remote / relative).read_text() == content
+
+
+def test_deploy_uses_a_fresh_upload_destination_per_attempt(tmp_path, monkeypatch):
+    revision = "a" * 40
+    uploads = []
+    previews = []
+    launched = []
+
+    def stage_snapshot(_repo, _ref, staging):
+        (staging / "scripts").mkdir()
+        for name in ("deploy-preflight.sh", "deploy-remote.sh"):
+            (staging / "scripts" / name).write_text(f"# {name}\n")
+        return revision
+
+    def run(command):
+        if command[0] == "rsync":
+            (previews if "--dry-run" in command else uploads).append(command[-1])
+        elif "--timeout" in command:
+            wrapper = Path(command[command.index("--body-file") + 1]).read_text()
+            launched.append(wrapper.splitlines()[1].split()[6])
+
+    monkeypatch.setattr(deploy, "stage_snapshot", stage_snapshot)
+    monkeypatch.setattr(deploy, "run", run)
+
+    deploy.deploy(tmp_path, revision=revision, dry_run=True)
+    assert uploads == launched == []
+    deploy.deploy(tmp_path, revision=revision, dry_run=False)
+    deploy.deploy(tmp_path, revision=revision, dry_run=False)
+
+    assert len(set(previews)) == 3
+    assert previews[1:] == uploads == [
+        f"{deploy.DEFAULT_DESTINATION}.release-{attempt}/" for attempt in launched
+    ]
 
 
 def test_configuration_diagnostic_does_not_echo_sensitive_values():
@@ -319,9 +353,15 @@ esac
 
 def _run_remote_deploy_fixture(tmp_path, scenario: str):
     remote = tmp_path / "remote"
-    (remote / "scripts").mkdir(parents=True)
-    (remote / ".deploy-revision").write_text("a" * 40 + "\n")
-    (remote / ".env").write_text("fixture only\n")
+    attempt = "1" * 32
+    contender = "2" * 32
+    release = remote / f".release-{attempt}"
+    competing_release = remote / f".release-{contender}"
+    for directory, revision in ((release, "a" * 40), (competing_release, "b" * 40)):
+        (directory / "scripts").mkdir(parents=True)
+        (directory / ".deploy-revision").write_text(revision + "\n")
+        (directory / "docker-compose.nc.yml").write_text(revision + "\n")
+    (remote / "docker-compose.nc.yml").write_text("previous compose\n")
     log = tmp_path / "commands.log"
     wait_count = tmp_path / "wait-count"
     fake_bin = tmp_path / "bin"
@@ -332,17 +372,35 @@ def _run_remote_deploy_fixture(tmp_path, scenario: str):
         """#!/usr/bin/env bash
 set -eu
 case "$*" in
+  'buildx build'*) echo "BUILD ${*: -3}" >> "$FAKE_LOG" ;;
   *'bot.state_snapshot backup'*)
     echo STATE_BACKUP >> "$FAKE_LOG"
     test "$SCENARIO" != backup-failure
     ;;
   *'bot.state_snapshot restore'*)
+    if [[ "$SCENARIO" == concurrent ]]; then
+      if flock -n "$DEPLOY_REMOTE/.deploy.lock" true; then
+        echo ROLLBACK_WITHOUT_LOCK >> "$FAKE_LOG"
+      fi
+    fi
     echo STATE_RESTORE >> "$FAKE_LOG"
     test "$SCENARIO" != restore-failure
     ;;
   'compose up'*) echo "COMPOSE_UP image=${BOT_IMAGE:-unset}" >> "$FAKE_LOG" ;;
   'compose stop'*) echo COMPOSE_STOP >> "$FAKE_LOG" ;;
-  'rm -f'*) echo CONTAINER_REMOVE >> "$FAKE_LOG" ;;
+  'rm -f'*)
+    echo CONTAINER_REMOVE >> "$FAKE_LOG"
+    [[ "$SCENARIO" != remove-* ]]
+    ;;
+  'container ls --all --filter name=^/tg-jira-bot$ --format {{.ID}}')
+    case "$SCENARIO" in
+      remove-running) echo running-candidate ;;
+      remove-unknown) exit 1 ;;
+      remove-absent) : ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  'container ls'*) exit 2 ;;
   'ps '*) echo fixture-container ;;
   *'{{.Image}}'*) echo sha256:previous-image ;;
   *'{{.Config.User}}'*) echo 10001:10001 ;;
@@ -362,8 +420,16 @@ count=0
 test ! -f "$WAIT_COUNT" || count=$(cat "$WAIT_COUNT")
 count=$((count + 1))
 echo "$count" > "$WAIT_COUNT"
-if { test "$SCENARIO" = startup-failure || test "$SCENARIO" = restore-failure; } && test "$count" = 1; then
-  exit 1
+if [[ "$count" == 1 ]]; then
+  case "$SCENARIO" in
+    concurrent)
+      if bash "$DEPLOY_SCRIPT" "$CONTENDER" 2>"$CONTENDER_STDERR"; then
+        echo CONTENDER_SUCCEEDED >> "$FAKE_LOG"
+      fi
+      exit 1
+      ;;
+    startup-failure|restore-failure|remove-*) exit 1 ;;
+  esac
 fi
 """
     )
@@ -377,9 +443,12 @@ fi
         FAKE_LOG=str(log),
         WAIT_COUNT=str(wait_count),
         SCENARIO=scenario,
+        DEPLOY_SCRIPT=str(ROOT / "scripts/deploy-remote.sh"),
+        CONTENDER=contender,
+        CONTENDER_STDERR=str(tmp_path / "contender.stderr"),
     )
     result = subprocess.run(
-        ["bash", str(ROOT / "scripts/deploy-remote.sh")],
+        ["bash", env["DEPLOY_SCRIPT"], attempt],
         env=env,
         text=True,
         stdout=subprocess.PIPE,
@@ -393,6 +462,9 @@ def test_remote_deploy_success_starts_one_new_container(tmp_path):
     result, commands = _run_remote_deploy_fixture(tmp_path, "success")
 
     assert result.returncode == 0
+    release = tmp_path / "remote" / (".release-" + "1" * 32)
+    assert commands[0] == f"BUILD -t tg-jira-tasks-bot:{'a' * 40} {release}"
+    assert not release.exists()
     assert commands.count("STATE_BACKUP") == 1
     assert commands.count("STATE_RESTORE") == 0
     assert sum(command.startswith("COMPOSE_UP") for command in commands) == 1
@@ -425,6 +497,41 @@ def test_remote_restore_failure_keeps_previous_image_stopped(tmp_path):
     assert commands.count("STATE_RESTORE") == 1
     assert commands.count("COMPOSE_UP image=sha256:previous-image") == 0
     assert "refusing to start the previous image" in result.stderr
+
+
+@pytest.mark.parametrize("scenario", ["remove-running", "remove-unknown"])
+def test_rollback_does_not_touch_state_without_proof_candidate_is_gone(tmp_path, scenario):
+    result, commands = _run_remote_deploy_fixture(tmp_path, scenario)
+
+    assert result.returncode != 0
+    assert commands[-1] == "CONTAINER_REMOVE"
+    assert "STATE_RESTORE" not in commands
+    assert "COMPOSE_UP image=sha256:previous-image" not in commands
+    assert "Cannot confirm candidate container is absent" in result.stderr
+
+
+def test_rollback_restores_if_failed_removal_left_no_candidate(tmp_path):
+    result, commands = _run_remote_deploy_fixture(tmp_path, "remove-absent")
+
+    assert result.returncode != 0
+    assert commands[-4:] == [
+        "CONTAINER_REMOVE", "STATE_RESTORE", "COMPOSE_UP image=sha256:previous-image", "WAIT"
+    ]
+
+
+def test_concurrent_deploy_cannot_build_or_switch_during_readiness_and_rollback(tmp_path):
+    result, commands = _run_remote_deploy_fixture(tmp_path, "concurrent")
+
+    assert result.returncode != 0
+    contender_error = (tmp_path / "contender.stderr").read_text()
+    assert "Another deployment holds the deploy lock" in contender_error
+    assert sum(command.startswith("BUILD ") for command in commands) == 1
+    assert commands.count("COMPOSE_STOP") == 1
+    assert "ROLLBACK_WITHOUT_LOCK" not in commands
+    assert commands[-3:] == ["STATE_RESTORE", "COMPOSE_UP image=sha256:previous-image", "WAIT"]
+    remote = tmp_path / "remote"
+    assert (remote / "docker-compose.nc.yml").read_text() == "a" * 40 + "\n"
+    assert not (remote / (".release-" + "2" * 32)).exists()
 
 
 def test_startup_wait_rejects_exit_without_historical_log_match():

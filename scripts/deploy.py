@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 DEPLOY_PATHS = (
     ".dockerignore",
@@ -23,14 +25,6 @@ DEPLOY_PATHS = (
     "scripts/wait_for_startup.py",
 )
 DEPLOY_METADATA = ".deploy-revision"
-# Receiver-side protection bounds --delete to content below managed directories
-# that are present in the staged snapshot (bot/ and scripts/). Every unrelated
-# root entry, including runtime directories and documentation, is preserved.
-RECEIVER_FILTER_RULES = (
-    "R /bot/***",
-    "R /scripts/***",
-    "P /*",
-)
 DEFAULT_HOST = "nc-bot-01"
 DEFAULT_DESTINATION = "nc-bot-01:/srv/tg-jira-bot/"
 DEFAULT_RSYNC_SHELL = (
@@ -97,25 +91,27 @@ def rsync_command(
 ) -> list[str]:
     command = [
         "rsync",
-        "-avzc",
+        "-avz",
         "--no-perms",
         "--no-owner",
         "--no-group",
-        "--delete",
         "--itemize-changes",
         "--rsync-path=sudo -n rsync",
     ]
     if dry_run:
         command.append("--dry-run")
-    for rule in RECEIVER_FILTER_RULES:
-        command.extend(["--filter", rule])
     command.extend(["-e", os.path.expanduser(rsync_shell), f"{staging}/", destination])
     return command
 
 
-def elevated_body(source: Path, destination: Path) -> Path:
+def elevated_body(source: Path, destination: Path, *args: str) -> Path:
     """The SSH alias uses ops; elevation stays explicit and non-interactive."""
-    destination.write_text("#!/bin/sh\nexec sudo -n bash <<'TG_JIRA_DEPLOY_BODY'\n" + source.read_text() + "\nTG_JIRA_DEPLOY_BODY\n")
+    command = shlex.join(["sudo", "-n", "bash", "-s", "--", *args])
+    destination.write_text(
+        f"#!/bin/sh\nexec {command} <<'TG_JIRA_DEPLOY_BODY'\n"
+        + source.read_text()
+        + "\nTG_JIRA_DEPLOY_BODY\n"
+    )
     return destination
 
 
@@ -130,23 +126,21 @@ def deploy(repo: Path, *, revision: str, dry_run: bool) -> None:
         for path in (*DEPLOY_PATHS, DEPLOY_METADATA):
             print(f"  {path}")
 
-        # Wrappers remain outside the allowlisted upload directory.
+        attempt = uuid4().hex
+        destination = f"{DEFAULT_DESTINATION}.release-{attempt}/"
         preflight = elevated_body(staging / "scripts/deploy-preflight.sh", workspace / "preflight.sh")
-        remote_body = elevated_body(staging / "scripts/deploy-remote.sh", workspace / "remote.sh")
-        try:
-            run(["sshai", "run", "--body-file", str(preflight), DEFAULT_HOST])
-        finally:
-            preflight.unlink(missing_ok=True)
+        run(["sshai", "run", "--body-file", str(preflight), DEFAULT_HOST])
 
-        print("Rsync dry-run (protected server-only paths are omitted from deletion):")
-        run(rsync_command(staging, DEFAULT_DESTINATION, dry_run=True))
+        print("Rsync dry-run (isolated release directory):")
+        run(rsync_command(staging, destination, dry_run=True))
         if dry_run:
-            remote_body.unlink(missing_ok=True)
             return
 
-        run(rsync_command(staging, DEFAULT_DESTINATION, dry_run=False))
+        remote_body = elevated_body(
+            staging / "scripts/deploy-remote.sh", workspace / "remote.sh", attempt
+        )
+        run(rsync_command(staging, destination, dry_run=False))
         run(["sshai", "run", "--timeout", "300", "--body-file", str(remote_body), DEFAULT_HOST])
-        remote_body.unlink(missing_ok=True)
 
 
 def main() -> int:

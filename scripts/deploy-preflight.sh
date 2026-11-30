@@ -13,6 +13,7 @@ fail() {
 
 command -v docker >/dev/null || fail 'docker is unavailable'
 command -v python3 >/dev/null || fail 'python3 is unavailable'
+command -v flock >/dev/null || fail 'flock is unavailable'
 test -d "$remote" || fail 'existing deployment directory is missing'
 test -f "$remote/runtime.env" || fail 'production environment file is missing'
 test -f "$remote/docker-compose.nc.yml" \

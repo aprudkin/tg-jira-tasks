@@ -12,10 +12,12 @@ backup_dir=''
 changed=0
 snapshot_ready=0
 builder=''
-cleanup_builder() {
+release=''
+cleanup() {
   if [[ -n "$builder" ]]; then docker buildx rm "$builder" >/dev/null 2>&1 || true; fi
+  if [[ -n "$release" ]]; then rm -rf -- "$release" || true; fi
 }
-trap cleanup_builder EXIT
+trap cleanup EXIT
 
 restore_state() {
   docker run --rm --network none --user 0 \
@@ -31,7 +33,14 @@ rollback() {
   trap - ERR
   set +e
   echo 'Deployment failed after the bot was stopped; attempting rollback' >&2
-  docker rm -f "$container" >/dev/null 2>&1 || true
+  if ! docker rm -f "$container" >/dev/null 2>&1; then
+    local remaining
+    if ! remaining=$(docker container ls --all --filter "name=^/${container}$" --format '{{.ID}}') \
+      || [[ -n "$remaining" ]]; then
+      echo 'Cannot confirm candidate container is absent; refusing to restore state or start the previous image' >&2
+      exit 1
+    fi
+  fi
 
   restore_status=0
   if ((snapshot_ready)); then
@@ -49,7 +58,7 @@ rollback() {
     BOT_IMAGE="$old_image" docker compose up -d --no-deps --no-build --force-recreate bot
     start_status=$?
     if ((start_status == 0)); then
-      python3 scripts/wait_for_startup.py "$container" --timeout "$wait_timeout"
+      python3 "$release/scripts/wait_for_startup.py" "$container" --timeout "$wait_timeout"
       start_status=$?
     fi
   else
@@ -72,8 +81,20 @@ on_error() {
 }
 
 main() {
+  local attempt=${1:-}
+  [[ "$attempt" =~ ^[0-9a-f]{32}$ ]] \
+    || { echo 'Invalid deployment attempt identifier' >&2; exit 1; }
   cd "$remote"
-  revision=$(tr -d '\n' < .deploy-revision)
+  [[ -d ".release-$attempt" && ! -L ".release-$attempt" ]] \
+    || { echo 'Deployment release directory is missing or invalid' >&2; exit 1; }
+  release="$PWD/.release-$attempt"
+
+  # Hold the same host lock through build, readiness and any rollback.
+  local lock_fd
+  exec {lock_fd}>.deploy.lock
+  flock -n "$lock_fd" || { echo 'Another deployment holds the deploy lock (or it is unavailable)' >&2; exit 1; }
+
+  revision=$(tr -d '\n' < "$release/.deploy-revision")
   [[ "$revision" =~ ^[0-9a-f]{40}$ ]] \
     || { echo 'Invalid deployment revision metadata' >&2; exit 1; }
   new_image="tg-jira-tasks-bot:${revision}"
@@ -85,11 +106,15 @@ main() {
   docker buildx create --name "$builder" --driver docker-container \
     --driver-opt network=example-bot-build --driver-opt memory=2g \
     --driver-opt cpu-quota=200000 --bootstrap >/dev/null
-  docker buildx build --builder "$builder" --load -t "$new_image" .
+  docker buildx build --builder "$builder" --load -t "$new_image" "$release"
+
+  # Keep the production Compose path stable, including resolution of runtime.env.
+  cp -- "$release/$COMPOSE_FILE" "$release/.compose-next"
+  mv -fT -- "$release/.compose-next" "$COMPOSE_FILE"
   BOT_IMAGE="$new_image" docker compose run --rm --no-deps \
     --entrypoint python bot -m bot.config_check
 
-  backup_dir="$remote/backups/${revision}-$(date -u +%Y%m%dT%H%M%SZ)"
+  backup_dir="$remote/backups/${revision}-$(date -u +%Y%m%dT%H%M%SZ)-${attempt}"
   mkdir -p "$backup_dir"
   chmod 700 "$remote/backups" "$backup_dir"
   trap on_error ERR
@@ -128,7 +153,7 @@ main() {
     '
 
   BOT_IMAGE="$new_image" docker compose up -d --no-deps --no-build --force-recreate bot
-  python3 scripts/wait_for_startup.py "$container" --timeout "$wait_timeout"
+  python3 "$release/scripts/wait_for_startup.py" "$container" --timeout "$wait_timeout"
 
   mapfile -t running < <(docker ps --filter "name=^/${container}$" --format '{{.ID}}')
   ((${#running[@]} == 1)) || { echo 'Singleton polling check failed' >&2; false; }
