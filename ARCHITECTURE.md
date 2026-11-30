@@ -59,9 +59,16 @@ Every list operation either returns a result whose completeness was established 
 | One issue's comments or changelog | 5000 records, at most 100 continuation pages |
 | All history processed by one poll | 20 000 records |
 
-Cloud comments and changelog are refetched from offset REST resources when the embedded collection is truncated. Data Center comments use the supported comment continuation in the same way. A proven-truncated Data Center changelog fails closed because this implementation has no supported continuation for it. Malformed pagination, duplicate/non-advancing pages, request limits and remote failures likewise abort the operation.
+Cloud search requires consistent last-page and token metadata. Data Center
+offset search rejects repeated issues and changes in the reported total.
+When an embedded comment collection or Cloud changelog is missing or incomplete,
+the bot reads it from the corresponding paginated REST endpoint. A Data Center
+changelog that cannot be proven complete aborts the poll: this implementation
+has no supported continuation. Inconsistent history pages, missing or duplicate
+record IDs, and unreadable event timestamps also abort the poll without
+advancing its cursor.
 
-For notification candidates, the personal channel JQL covers assignee, reporter and watcher scopes for `currentUser()`. A colleague channel is deliberately assignee-only. Exact event timestamps, not the minute-resolution JQL candidate boundary, determine inclusion. Extracted event kinds are issue creation, comments on currently non-closed issues, status changes and assignments to the channel's tracked user.
+For notification candidates, the personal channel JQL covers assignee, reporter and watcher scopes for `currentUser()`. A colleague channel is deliberately assignee-only. Exact event timestamps, not the JQL candidate boundary, determine inclusion. Extracted event kinds are issue creation, comments on currently non-closed issues, status changes and assignments to the channel's tracked user.
 
 ## Notification model
 
@@ -78,7 +85,7 @@ Per-channel deduplication is intentional. If the personal and a colleague channe
 
 ## Polling and delivery
 
-For a channel with durable cursor `C`, a poll captures UTC `H` immediately before Jira access and requests candidate events from `(C - 10 minutes, H]`. The relative JQL lookback is conservatively widened for minute rounding and clock skew; exact timestamps are normalized to UTC with fractional precision.
+For a channel with durable cursor `C`, a poll captures UTC `H` immediately before Jira access and requests candidate events from `(C - 10 minutes, H]`. Cloud uses a relative JQL lookback widened for minute rounding and clock skew. Data Center uses a fixed UTC epoch-millisecond lower bound so it cannot drift between offset requests. Exact event timestamps are normalized to UTC with fractional precision.
 
 A poll then:
 

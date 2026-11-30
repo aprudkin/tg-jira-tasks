@@ -46,7 +46,7 @@ def test_cloud_count_reads_every_minimal_token_page_without_total(total):
     client = MagicMock()
     client._is_cloud = True
 
-    def search(jql, *, nextPageToken, maxResults, fields, json_result):
+    def search(_jql, *, nextPageToken, maxResults, **_):
         start = int(nextPageToken) if nextPageToken is not None else 0
         issues = all_issues[start:start + maxResults]
         next_start = start + len(issues)

@@ -7,7 +7,6 @@
 - событие assigned срабатывает только когда item.to == target.
 """
 from datetime import datetime
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from bot.services.jira import jira_service
@@ -21,32 +20,38 @@ BEFORE = "2026-01-01T09:00:00.000+0000"
 
 def _issue(key="ABC-1", assignee_to=None):
     """Фейковый issue с одной changelog-записью смены assignee (если задано)."""
-    fields = SimpleNamespace(
-        summary="sum",
-        status=SimpleNamespace(name="In Progress"),
-        created=BEFORE,
-        reporter=SimpleNamespace(name="rep", displayName="Rep", accountId="rep"),
-        assignee=SimpleNamespace(displayName="Asg"),
-        comment=SimpleNamespace(comments=[]),
-    )
     histories = []
     if assignee_to is not None:
-        item = SimpleNamespace(field="assignee", to=assignee_to, toString="Disp", fromString=None)
-        histories.append(SimpleNamespace(
-            id="h1",
-            created=AFTER,
-            author=SimpleNamespace(name="act", displayName="Act", accountId="act"),
-            items=[item],
-        ))
-    return SimpleNamespace(key=key, fields=fields, changelog=SimpleNamespace(histories=histories))
+        histories.append({
+            "id": "h1",
+            "created": AFTER,
+            "author": {"name": "act", "displayName": "Act", "accountId": "act"},
+            "items": [{"field": "assignee", "to": assignee_to, "toString": "Disp"}],
+        })
+    return {
+        "id": "1",
+        "key": key,
+        "fields": {
+            "summary": "sum",
+            "status": {"name": "In Progress"},
+            "created": BEFORE,
+            "reporter": {"name": "rep", "displayName": "Rep", "accountId": "rep"},
+            "assignee": {"displayName": "Asg"},
+            "comment": {"comments": [], "startAt": 0, "total": 0},
+        },
+        "changelog": {"histories": histories, "startAt": 0, "total": len(histories)},
+    }
 
 
 def _mock_client(monkeypatch, issues):
     client = MagicMock()
+    client._is_cloud = False
+    client._options = {}
+    client._session = None
     captured = {}
-    def fake_search(jql, **kw):
+    def fake_search(jql, *, startAt, **_):
         captured["jql"] = jql
-        return issues
+        return {"issues": issues, "startAt": startAt, "total": len(issues)}
     client.search_issues.side_effect = fake_search
     client.current_user.return_value = "me"
     monkeypatch.setattr(jira_service, "_client", client)

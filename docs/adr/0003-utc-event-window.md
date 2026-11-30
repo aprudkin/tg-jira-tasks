@@ -16,7 +16,12 @@ A poll records an event ID only after every Telegram message chunk for that even
 
 The state write uses atomic replacement. A process crash after Telegram accepts a message but before the state write can cause a duplicate on replay. The guarantee is therefore at-least-once delivery, not exactly-once delivery; there is no durable outbox.
 
-JQL uses a relative candidate lookback rather than an absolute date. Its duration is the elapsed time from the lower bound to query construction, rounded up to a whole minute, plus two minutes. This is a conservative candidate filter; exact inclusion uses event timestamps converted to UTC with fractional seconds preserved.
+Cloud JQL uses a relative candidate lookback: the elapsed time from the lower
+bound to query construction, rounded up to a whole minute, plus two minutes.
+Data Center uses the same fixed lower bound in UTC epoch milliseconds on every
+offset page. This avoids both the account time zone and the drift of a relative
+filter evaluated on separate requests. Both are candidate filters; exact
+inclusion uses event timestamps converted to UTC with fractional seconds preserved.
 
 For legacy state without a cursor, restored channels receive one startup baseline and save it before polling. This prevents an unexpected notification flood for the downtime before the upgrade, at the cost of not replaying that historical interval.
 

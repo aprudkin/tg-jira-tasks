@@ -3,11 +3,12 @@ import logging
 import math
 import threading
 import unicodedata
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from jira import JIRA
-from jira.resources import dict2resource
+from jira.resources import Issue, dict2resource
 
 from bot import status
 from bot.config import settings
@@ -40,6 +41,64 @@ def _jql_identity_literal(identity: str) -> str:
         raise ValueError("JQL identity must not contain control characters")
     escaped = identity.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
+
+
+def _page_rows(response: object, key: str, context: str) -> list:
+    if not isinstance(response, dict) or not isinstance(response.get(key), list):
+        raise IncompleteJiraDataError(f"Malformed {context} page")
+    return response[key]
+
+
+def _offset_pages(
+    fetch: Callable[[int], dict],
+    *,
+    key: str,
+    context: str,
+    page_limit: int,
+    result_limit: int,
+) -> Iterator[list]:
+    """Require one consistent total and a contiguous sequence of offsets."""
+    start_at = 0
+    expected_total = None
+    for _ in range(page_limit):
+        response = fetch(start_at)
+        rows = _page_rows(response, key, context)
+        offset = response.get("startAt")
+        if type(offset) is not int or offset != start_at:
+            raise IncompleteJiraDataError(f"{context} returned an invalid offset")
+        total = response.get("total")
+        if type(total) is not int or total < 0:
+            raise IncompleteJiraDataError(f"{context} returned an invalid total")
+        if expected_total is not None and total != expected_total:
+            raise IncompleteJiraDataError(f"{context} total changed between pages")
+        if total > result_limit:
+            raise IncompleteJiraDataError(f"{context} exceeded {result_limit} records")
+        expected_total = total
+
+        end = start_at + len(rows)
+        if end > total:
+            raise IncompleteJiraDataError(f"{context} returned more records than total")
+        complete = end == total
+        is_last = response.get("isLast", complete)
+        if type(is_last) is not bool or is_last != complete:
+            raise IncompleteJiraDataError(f"{context} returned a contradictory last-page marker")
+        if not rows and not complete:
+            raise IncompleteJiraDataError(f"{context} returned an empty page before total")
+        yield rows
+        if complete:
+            return
+        start_at = end
+    raise IncompleteJiraDataError(f"{context} exceeded the page request limit")
+
+
+def _remember_history_id(value: object, seen: set[str], context: str) -> None:
+    if type(value) is int and value > 0:
+        value = str(value)
+    if not isinstance(value, str) or not value.strip():
+        raise IncompleteJiraDataError(f"{context} returned a record without a valid ID")
+    if value in seen:
+        raise IncompleteJiraDataError(f"{context} returned a duplicate record")
+    seen.add(value)
 
 
 @dataclass
@@ -235,26 +294,53 @@ class JiraService:
             raise IncompleteJiraDataError("Jira count returned an invalid total")
         return total
 
-    def _count_cloud_issues(self, jql: str) -> int:
-        """Считает Cloud-результат по token-pages без тяжёлых полей и partial-ответов."""
-        jql = self._stable_jql(jql)
+    def _cloud_issue_pages(
+        self, jql: str, *, fields: list[str], page_limit: int, expand: str | None = None
+    ) -> Iterator[list]:
+        """Read raw Cloud pages: the SDK's ResultList drops isLast."""
         token: str | None = None
         seen_tokens: set[str] = set()
-        seen_ids: set[str] = set()
-        seen_keys: set[str] = set()
-
-        for page_count in range(1, self.COUNT_PAGE_LIMIT + 1):
+        for _ in range(page_limit):
             response = self.client.enhanced_search_issues(
                 jql,
                 nextPageToken=token,
                 maxResults=self.PAGE_SIZE,
-                fields=[],
+                fields=fields,
+                expand=expand,
                 json_result=True,
             )
-            if not isinstance(response, dict) or not isinstance(response.get("issues"), list):
-                raise IncompleteJiraDataError("Jira count returned a malformed Cloud page")
+            issues = _page_rows(response, "issues", "Jira Cloud search")
+            is_last = response.get("isLast")
+            next_token = response.get("nextPageToken")
+            if type(is_last) is not bool:
+                raise IncompleteJiraDataError("Jira Cloud search returned an invalid last-page marker")
+            if next_token is not None and (
+                not isinstance(next_token, str) or not next_token.strip()
+            ):
+                raise IncompleteJiraDataError("Jira Cloud search returned an invalid page token")
+            if is_last and next_token is not None:
+                raise IncompleteJiraDataError("Jira Cloud search returned contradictory pagination metadata")
+            if not is_last and next_token is None:
+                raise IncompleteJiraDataError("Jira Cloud search ended before the last page")
+            if next_token is not None:
+                if not issues:
+                    raise IncompleteJiraDataError("Jira Cloud search returned an empty continuation page")
+                if next_token == token or next_token in seen_tokens:
+                    raise IncompleteJiraDataError("Jira Cloud search returned a repeated page token")
+                seen_tokens.add(next_token)
+            yield issues
+            if next_token is None:
+                return
+            token = next_token
+        raise IncompleteJiraDataError("Jira Cloud search exceeded the page request limit")
 
-            issues = response["issues"]
+    def _count_cloud_issues(self, jql: str) -> int:
+        """Считает Cloud-результат по token-pages без тяжёлых полей и partial-ответов."""
+        seen_ids: set[str] = set()
+        seen_keys: set[str] = set()
+        for issues in self._cloud_issue_pages(
+            self._stable_jql(jql), fields=[], page_limit=self.COUNT_PAGE_LIMIT
+        ):
             for issue in issues:
                 if not isinstance(issue, dict):
                     raise IncompleteJiraDataError("Jira count returned a malformed issue")
@@ -272,31 +358,7 @@ class JiraService:
                     raise IncompleteJiraDataError(
                         f"Jira count exceeded {self.COUNT_ISSUE_LIMIT} issues"
                     )
-
-            is_last = response.get("isLast")
-            if type(is_last) is not bool:
-                raise IncompleteJiraDataError("Jira count returned an invalid last-page marker")
-            has_token = "nextPageToken" in response and response["nextPageToken"] is not None
-            next_token = response.get("nextPageToken")
-            if has_token and (not isinstance(next_token, str) or not next_token.strip()):
-                raise IncompleteJiraDataError("Jira count returned an invalid page token")
-            if is_last and has_token:
-                raise IncompleteJiraDataError("Jira count returned contradictory pagination metadata")
-            if not has_token:
-                if not is_last:
-                    raise IncompleteJiraDataError("Jira count ended before the last page")
-                logger.debug("Counted %d Jira issues in %d Cloud pages", len(seen_ids), page_count)
-                return len(seen_ids)
-            if not issues:
-                raise IncompleteJiraDataError("Jira count returned an empty continuation page")
-            if next_token == token or next_token in seen_tokens:
-                raise IncompleteJiraDataError("Jira count returned a repeated page token")
-            if page_count == self.COUNT_PAGE_LIMIT:
-                raise IncompleteJiraDataError("Jira count exceeded the page request limit")
-            seen_tokens.add(next_token)
-            token = next_token
-
-        raise IncompleteJiraDataError("Jira count exceeded the page request limit")
+        return len(seen_ids)
 
     async def has_visible_assigned_tasks(self, user: str) -> bool:
         """Проверяет одним запросом, видна ли хотя бы одна задача пользователя."""
@@ -340,93 +402,53 @@ class JiraService:
     ) -> list:
         """Читает Cloud token-pages или DC offset-pages, не возвращая неполный результат."""
         jql = self._stable_jql(jql)
-        issues: list = []
+        client = self.client
+        is_cloud = getattr(client, "_is_cloud", False) is True
+        if is_cloud:
+            pages = self._cloud_issue_pages(
+                jql, fields=fields, expand=expand, page_limit=self.SEARCH_PAGE_LIMIT
+            )
+        else:
+            pages = _offset_pages(
+                lambda start_at: client.search_issues(
+                    jql, startAt=start_at, fields=fields, maxResults=self.PAGE_SIZE,
+                    expand=expand, json_result=True,
+                ),
+                key="issues",
+                context="Jira search",
+                page_limit=self.SEARCH_PAGE_LIMIT,
+                result_limit=limit,
+            )
+
+        issues: list[Issue] = []
+        seen_ids: set[str] = set()
         seen_keys: set[str] = set()
         raw_count = 0
-
-        if getattr(self.client, "_is_cloud", False) is True:
-            token: str | None = None
-            seen_tokens: set[str] = set()
-            page_count = 0
-            while True:
-                page_count += 1
-                if page_count > self.SEARCH_PAGE_LIMIT:
-                    raise IncompleteJiraDataError("Jira search exceeded the page request limit")
-                page = self.client.enhanced_search_issues(
-                    jql,
-                    nextPageToken=token,
-                    fields=fields,
-                    maxResults=self.PAGE_SIZE,
-                    expand=expand,
-                )
-                page_items = list(page)
-                raw_count += len(page_items)
-                if raw_count > limit:
-                    raise IncompleteJiraDataError(f"Jira search exceeded {limit} issues")
-                added = 0
-                for issue in page_items:
-                    if issue.key not in seen_keys:
-                        seen_keys.add(issue.key)
-                        issues.append(issue)
-                        added += 1
-
-                next_token = getattr(page, "nextPageToken", None)
-                if not next_token:
-                    return issues
-                if not page_items or added == 0:
-                    raise IncompleteJiraDataError("Jira search page did not add any issues")
-                if next_token == token or next_token in seen_tokens:
-                    raise IncompleteJiraDataError("Jira search returned a repeated page token")
-                seen_tokens.add(next_token)
-                token = next_token
-
-        start_at = 0
-        page_count = 0
-        while True:
-            page_count += 1
-            if page_count > self.SEARCH_PAGE_LIMIT:
-                raise IncompleteJiraDataError("Jira search exceeded the page request limit")
-            page = self.client.search_issues(
-                jql,
-                startAt=start_at,
-                fields=fields,
-                maxResults=self.PAGE_SIZE,
-                expand=expand,
-            )
-            page_items = list(page)
-            response_start = getattr(page, "startAt", start_at)
-            if response_start != start_at:
-                raise IncompleteJiraDataError("Jira search returned a non-advancing offset")
-
-            raw_count += len(page_items)
+        for page in pages:
+            raw_count += len(page)
             if raw_count > limit:
                 raise IncompleteJiraDataError(f"Jira search exceeded {limit} issues")
-            added = 0
-            for issue in page_items:
-                if issue.key not in seen_keys:
-                    seen_keys.add(issue.key)
-                    issues.append(issue)
-                    added += 1
-
-            total = getattr(page, "total", None)
-            if not page_items:
-                if total is not None and start_at < total:
-                    raise IncompleteJiraDataError("Jira search returned an empty page before total")
-                return issues
-            if getattr(page, "isLast", False) is True:
-                return issues
-            if added == 0:
+            previous_size = len(issues)
+            for raw in page:
+                if not isinstance(raw, dict):
+                    raise IncompleteJiraDataError("Jira search returned a malformed issue")
+                issue_id, key = raw.get("id"), raw.get("key")
+                if (
+                    not isinstance(issue_id, str) or not issue_id.strip()
+                    or not isinstance(key, str) or not key.strip()
+                    or not isinstance(raw.get("fields"), dict)
+                ):
+                    raise IncompleteJiraDataError("Jira search returned an issue without ID, key or fields")
+                if issue_id in seen_ids or key in seen_keys:
+                    if not is_cloud:
+                        raise IncompleteJiraDataError("Jira search returned a duplicate issue")
+                    continue
+                seen_ids.add(issue_id)
+                seen_keys.add(key)
+                issues.append(Issue(client._options, client._session, raw))
+            if page and len(issues) == previous_size:
                 raise IncompleteJiraDataError("Jira search page did not add any issues")
-
-            next_start = start_at + len(page_items)
-            response_size = getattr(page, "maxResults", None) or self.PAGE_SIZE
-            # ResultList подставляет len(page), когда сервер не прислал total.
-            # Поэтому полную страницу всегда подтверждаем ещё одним запросом.
-            if len(page_items) < response_size and (total is None or next_start >= total):
-                return issues
-            if next_start <= start_at:
-                raise IncompleteJiraDataError("Jira search offset did not advance")
-            start_at = next_start
+        return issues
 
     def _search_issues(self, jql: str, include_assignee: bool = False) -> list[JiraTask]:
         """Выполняет полный ограниченный поиск задач и возвращает JiraTask."""
@@ -487,35 +509,37 @@ class JiraService:
     ) -> list[JiraEvent]:
         """Получает события целевого пользователя из UTC-интервала `(since, until]`.
 
-        Относительная граница JQL выбирает заведомо более широкий набор кандидатов.
-        Точные границы применяются ниже к меткам времени, приведённым к UTC.
+        JQL выбирает более широкий набор кандидатов; точное окно применяется к событиям.
 
         target=None → личный канал: задачи где я assignee, reporter или watcher.
         target="X"  → канал коллеги: только задачи, назначенные на X (ADR-0001).
         """
-        query_now = utc_now_naive()
-        until = until or query_now
+        until = until or utc_now_naive()
         if since.tzinfo is not None or until.tzinfo is not None:
             raise ValueError("Event cursors must be naive UTC datetimes")
         if until < since:
             raise ValueError("Event window end must not precede its cursor")
 
         events: list[JiraEvent] = []
-        lookback = self._relative_jql_lookback(since, query_now)
 
         if target is None:
             # Личный канал: задачи, где я assignee, reporter или watcher
             assign_target = self.client.current_user()
-            jql = (
-                f'(assignee = currentUser() OR reporter = currentUser() OR watcher = currentUser()) '
-                f'AND updated >= "{lookback}" ORDER BY updated DESC'
-            )
+            scope = "(assignee = currentUser() OR reporter = currentUser() OR watcher = currentUser())"
         else:
             # Канал коллеги: только назначенные на него (ADR-0001) — это и «его тикеты»
             # по смыслу, и обход прав Manage Watchers (watcher по чужому юзеру не спрашиваем).
             assign_target = target
             target_literal = _jql_identity_literal(target)
-            jql = f'assignee = {target_literal} AND updated >= "{lookback}" ORDER BY updated DESC'
+            scope = f"assignee = {target_literal}"
+
+        if getattr(self.client, "_is_cloud", False) is True:
+            cutoff = f'"{self._relative_jql_lookback(since, utc_now_naive())}"'
+        else:
+            # Unquoted JQL dates are epoch milliseconds. Unlike "-Nm", this
+            # lower bound stays fixed across independent DC offset requests.
+            cutoff = (since - datetime(1970, 1, 1)) // timedelta(milliseconds=1)
+        jql = f"{scope} AND updated >= {cutoff} ORDER BY updated DESC"
 
         issues = self._search_issue_pages(
             jql,
@@ -529,8 +553,8 @@ class JiraService:
             issue_url = f"{settings.jira_url}/browse/{issue.key}"
 
             # Проверяем, была ли задача создана после since (новая задача)
-            created_dt = self._parse_jira_datetime(issue.fields.created)
-            if created_dt is not None and since < created_dt <= until:
+            created_dt = self._parse_jira_datetime(getattr(issue.fields, "created", None))
+            if since < created_dt <= until:
                 # Получаем автора (reporter)
                 reporter_name = getattr(issue.fields.reporter, "name", "") or getattr(issue.fields.reporter, "accountId", "")
                 reporter_display = getattr(issue.fields.reporter, "displayName", reporter_name)
@@ -553,15 +577,13 @@ class JiraService:
 
             # Проверяем комментарии (только для открытых задач)
             is_closed = issue.fields.status.name in status.CLOSED_GROUP
-            comments = []
-            if hasattr(issue.fields, "comment") and issue.fields.comment and not is_closed:
+            if not is_closed:
                 comments = self._complete_comments(issue)
                 history_count += len(comments)
                 self._check_poll_history_limit(history_count)
                 for comment in comments:
-                    comment_created = self._parse_jira_datetime(comment.created)
-                    # Пропускаем события с некорректной датой или старые
-                    if comment_created is None or not since < comment_created <= until:
+                    comment_created = self._parse_jira_datetime(getattr(comment, "created", None))
+                    if not since < comment_created <= until:
                         continue
 
                     author_name = getattr(comment.author, "name", "") or getattr(comment.author, "accountId", "")
@@ -583,164 +605,119 @@ class JiraService:
                     ))
 
             # Проверяем changelog на изменения статуса и назначения
-            if hasattr(issue, "changelog") and issue.changelog:
-                histories = self._complete_changelog(issue)
-                history_count += len(histories)
-                self._check_poll_history_limit(history_count)
-                for history in histories:
-                    history_created = self._parse_jira_datetime(history.created)
-                    # Пропускаем события с некорректной датой или старые
-                    if history_created is None or not since < history_created <= until:
-                        continue
+            histories = self._complete_changelog(issue)
+            history_count += len(histories)
+            self._check_poll_history_limit(history_count)
+            for history in histories:
+                history_created = self._parse_jira_datetime(getattr(history, "created", None))
+                if not since < history_created <= until:
+                    continue
 
-                    author_name = getattr(history.author, "name", "") or getattr(history.author, "accountId", "")
-                    author_display = getattr(history.author, "displayName", author_name)
+                author_name = getattr(history.author, "name", "") or getattr(history.author, "accountId", "")
+                author_display = getattr(history.author, "displayName", author_name)
 
-                    for item in history.items:
-                        if item.field == "status":
-                            events.append(JiraEvent(
-                                id=f"status_{history.id}_{item.field}",
-                                issue_key=issue.key,
-                                issue_summary=issue.fields.summary,
-                                issue_url=issue_url,
-                                event_type="status_change",
-                                author=author_display,
-                                author_id=author_name,
-                                details=f"{item.fromString} → {item.toString}",
-                                timestamp=history_created,
-                                to_status=item.toString,
-                            ))
-                        elif item.field == "assignee" and item.to == assign_target:
-                            # item.to содержит username/accountId, item.toString - displayName
-                            assigned_details = (
-                                "Назначено на вас" if target is None
-                                else f"Назначено на {item.toString}"
-                            )
-                            events.append(JiraEvent(
-                                id=f"assign_{history.id}_{item.field}",
-                                issue_key=issue.key,
-                                issue_summary=issue.fields.summary,
-                                issue_url=issue_url,
-                                event_type="assigned",
-                                author=author_display,
-                                author_id=author_name,
-                                details=assigned_details,
-                                timestamp=history_created,
-                            ))
-
-        # Повтор на границе страниц не должен порождать два события в одном опросе.
+                for item in history.items:
+                    if item.field == "status":
+                        events.append(JiraEvent(
+                            id=f"status_{history.id}_{item.field}",
+                            issue_key=issue.key,
+                            issue_summary=issue.fields.summary,
+                            issue_url=issue_url,
+                            event_type="status_change",
+                            author=author_display,
+                            author_id=author_name,
+                            details=f"{item.fromString} → {item.toString}",
+                            timestamp=history_created,
+                            to_status=item.toString,
+                        ))
+                    elif item.field == "assignee" and item.to == assign_target:
+                        # item.to содержит username/accountId, item.toString - displayName
+                        assigned_details = (
+                            "Назначено на вас" if target is None
+                            else f"Назначено на {item.toString}"
+                        )
+                        events.append(JiraEvent(
+                            id=f"assign_{history.id}_{item.field}",
+                            issue_key=issue.key,
+                            issue_summary=issue.fields.summary,
+                            issue_url=issue_url,
+                            event_type="assigned",
+                            author=author_display,
+                            author_id=author_name,
+                            details=assigned_details,
+                            timestamp=history_created,
+                        ))
+        # Несколько changelog items одной записи могут дать тот же event ID.
         unique_events = {(event.issue_key, event.id): event for event in events}
         return sorted(unique_events.values(), key=lambda event: (event.timestamp, event.issue_key, event.id))
 
-    @staticmethod
-    def _embedded_page_is_incomplete(container, items: list) -> bool:
-        """Проверяет усечение embedded-коллекции по Jira pagination metadata."""
+    def _embedded_history(self, container, key: str, context: str) -> list | None:
+        """Return a full embedded collection, or require a separate read."""
+        items = getattr(container, key, None)
         total = getattr(container, "total", None)
-        start_at = getattr(container, "startAt", 0)
-        return total is not None and start_at + len(items) < total
+        start_at = getattr(container, "startAt", None)
+        if total is not None and (type(total) is not int or total < 0):
+            raise IncompleteJiraDataError(f"{context} returned an invalid total")
+        if start_at is not None and (type(start_at) is not int or start_at < 0):
+            raise IncompleteJiraDataError(f"{context} returned an invalid offset")
+        if (total is not None and total > self.HISTORY_LIMIT_PER_ISSUE) or (
+            isinstance(items, list) and len(items) > self.HISTORY_LIMIT_PER_ISSUE
+        ):
+            raise IncompleteJiraDataError(f"{context} exceeded {self.HISTORY_LIMIT_PER_ISSUE} records")
+        if not isinstance(items, list) or total is None or start_at is None:
+            return None
+        if start_at + len(items) > total:
+            raise IncompleteJiraDataError(f"{context} returned more records than total")
+        if start_at != 0 or len(items) != total:
+            return None
+        seen_ids: set[str] = set()
+        for item in items:
+            _remember_history_id(getattr(item, "id", None), seen_ids, context)
+        return items
 
     def _complete_comments(self, issue) -> list:
-        """Возвращает полные комментарии либо завершает весь опрос ошибкой."""
-        container = issue.fields.comment
-        embedded = list(container.comments)
-        has_raw = isinstance(getattr(issue, "raw", None), dict)
-        incomplete = self._embedded_page_is_incomplete(container, embedded)
-        total = getattr(container, "total", None)
-        if len(embedded) > self.HISTORY_LIMIT_PER_ISSUE or (
-            total is not None and total > self.HISTORY_LIMIT_PER_ISSUE
-        ):
-            raise IncompleteJiraDataError(
-                f"Comments for {issue.key} exceeded {self.HISTORY_LIMIT_PER_ISSUE} records"
-            )
-        if total is not None and not incomplete:
-            return embedded
-        if total is None and not has_raw:
+        embedded = self._embedded_history(
+            getattr(issue.fields, "comment", None), "comments", f"Comments for {issue.key}"
+        )
+        if embedded is not None:
             return embedded
         return self._fetch_offset_history(issue.key, "comment", "comments")
 
     def _complete_changelog(self, issue) -> list:
-        """Возвращает полный changelog; DC с доказанным усечением блокирует cursor."""
-        container = issue.changelog
-        embedded = list(container.histories)
-        has_raw = isinstance(getattr(issue, "raw", None), dict)
-        incomplete = self._embedded_page_is_incomplete(container, embedded)
-        total = getattr(container, "total", None)
-        if len(embedded) > self.HISTORY_LIMIT_PER_ISSUE or (
-            total is not None and total > self.HISTORY_LIMIT_PER_ISSUE
-        ):
-            raise IncompleteJiraDataError(
-                f"Changelog for {issue.key} exceeded {self.HISTORY_LIMIT_PER_ISSUE} records"
-            )
-        if total is not None and not incomplete:
+        embedded = self._embedded_history(
+            getattr(issue, "changelog", None), "histories", f"Changelog for {issue.key}"
+        )
+        if embedded is not None:
             return embedded
-        if total is None and not has_raw:
-            return embedded
-
         if getattr(self.client, "_is_cloud", False) is True:
             return self._fetch_offset_history(issue.key, "changelog", "values")
         raise IncompleteJiraDataError(
-            f"Changelog for {issue.key} is truncated and Jira Data Center has no supported continuation"
+            f"Changelog for {issue.key} is missing or incomplete "
+            "and Jira Data Center has no supported continuation"
         )
 
     def _fetch_offset_history(self, issue_key: str, resource: str, items_key: str) -> list:
         """Читает offset-pages history через изолированный raw REST adapter."""
+        client = self.client
+        context = f"{resource} for {issue_key}"
         items: list = []
         seen_ids: set[str] = set()
-        start_at = 0
-        page_count = 0
-        while True:
-            page_count += 1
-            if page_count > self.HISTORY_PAGE_LIMIT:
-                raise IncompleteJiraDataError(
-                    f"{resource} for {issue_key} exceeded the page request limit"
-                )
-            response = self.client._get_json(
+        for page in _offset_pages(
+            lambda start_at: client._get_json(
                 f"issue/{issue_key}/{resource}",
                 params={"startAt": start_at, "maxResults": self.PAGE_SIZE},
-            )
-            if not isinstance(response, dict) or not isinstance(response.get(items_key), list):
-                raise IncompleteJiraDataError(f"Malformed {resource} page for {issue_key}")
-            response_start = response.get("startAt", start_at)
-            if response_start != start_at:
-                raise IncompleteJiraDataError(f"Non-advancing {resource} page for {issue_key}")
-
-            raw_items = response[items_key]
-            if start_at + len(raw_items) > self.HISTORY_LIMIT_PER_ISSUE:
-                raise IncompleteJiraDataError(
-                    f"{resource} for {issue_key} exceeded {self.HISTORY_LIMIT_PER_ISSUE} records"
-                )
-            added = 0
-            for raw_item in raw_items:
-                item_id = str(raw_item.get("id", ""))
-                if item_id and item_id not in seen_ids:
-                    seen_ids.add(item_id)
-                    items.append(dict2resource(
-                        raw_item,
-                        options=self.client._options,
-                        session=self.client._session,
-                    ))
-                    added += 1
-
-            next_start = start_at + len(raw_items)
-            total = response.get("total")
-            page_size = response.get("maxResults", self.PAGE_SIZE)
-            if not raw_items:
-                if total is not None and start_at < total:
-                    raise IncompleteJiraDataError(
-                        f"Empty {resource} page before total for {issue_key}"
-                    )
-                return items
-            if total is not None and next_start >= total:
-                return items
-            if added == 0:
-                raise IncompleteJiraDataError(
-                    f"{resource} page did not add any records for {issue_key}"
-                )
-            if total is None and len(raw_items) < page_size:
-                return items
-            if next_start <= start_at:
-                raise IncompleteJiraDataError(f"{resource} offset did not advance for {issue_key}")
-            start_at = next_start
+            ),
+            key=items_key,
+            context=context,
+            page_limit=self.HISTORY_PAGE_LIMIT,
+            result_limit=self.HISTORY_LIMIT_PER_ISSUE,
+        ):
+            for raw in page:
+                if not isinstance(raw, dict):
+                    raise IncompleteJiraDataError(f"{context} returned a malformed record")
+                _remember_history_id(raw.get("id"), seen_ids, context)
+                items.append(dict2resource(raw, options=client._options, session=client._session))
+        return items
 
     def _check_poll_history_limit(self, count: int) -> None:
         if count > self.HISTORY_LIMIT_PER_POLL:
@@ -749,21 +726,16 @@ class JiraService:
             )
 
     @staticmethod
-    def _parse_jira_datetime(dt_str: str) -> datetime | None:
-        """Парсит строку даты из Jira API.
-
-        Jira возвращает даты в формате: 2024-01-15T10:30:00.000+0000
-        Возвращает datetime в UTC или None при ошибке парсинга.
-        """
-        try:
-            dt = datetime.fromisoformat(dt_str)
-            if dt.tzinfo is None:
-                raise ValueError("timezone offset is missing")
-            # Внутренний контракт курсора — UTC без tzinfo; дробная часть сохраняется.
-            return dt.astimezone(timezone.utc).replace(tzinfo=None)
-        except (ValueError, TypeError, AttributeError) as e:
-            logger.warning(f"Ошибка парсинга даты '{dt_str}': {e}")
-            return None
+    def _parse_jira_datetime(value: object) -> datetime:
+        """Разбирает обязательную дату Jira и сохраняет дробную часть в UTC."""
+        if isinstance(value, str):
+            try:
+                parsed = datetime.fromisoformat(value)
+                if parsed.tzinfo is not None:
+                    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+            except (ValueError, OverflowError):
+                pass
+        raise IncompleteJiraDataError("Jira event has an invalid timestamp")
 
 
 jira_service = JiraService()
