@@ -8,7 +8,7 @@ import pytest
 import bot.handlers.tasks as tasks
 import bot.services.jira as jira_module
 from bot.services.jira import JiraService
-from bot.services.notifications import Channel
+from bot.services.notifications import Channel, NotificationService
 
 
 def _message():
@@ -68,6 +68,27 @@ async def test_silent_without_user_handles_jira_initialization_error(monkeypatch
     await tasks.cmd_silent(message, _command("silent"))
 
     message.answer.assert_awaited_once_with("⚠️ Could not determine your Jira username.")
+
+
+@pytest.mark.asyncio
+async def test_silent_rejects_identity_that_cannot_be_restored(
+    monkeypatch, state_path, fake_jira
+):
+    service = NotificationService(jira=fake_jira, state_file=state_path)
+    await service.mute_user("alice")
+    original_state = state_path.read_bytes()
+    monkeypatch.setattr(tasks, "notification_service", service)
+    message = _message()
+    invalid_user = "alice\nbob"
+
+    await tasks.cmd_silent(message, _command("silent", invalid_user))
+
+    message.answer.assert_awaited_once_with("⚠️ Укажи корректное имя пользователя Jira.")
+    assert not service.is_user_silent(invalid_user)
+    assert state_path.read_bytes() == original_state
+    restored = NotificationService(jira=fake_jira, state_file=state_path)
+    assert restored.state_load_error is None
+    assert restored.is_user_silent("alice")
 
 
 @pytest.mark.asyncio

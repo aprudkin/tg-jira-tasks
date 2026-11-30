@@ -850,6 +850,7 @@ class NotificationService:
     # ---- Тихий режим (сквозной, по автору события) -----------------------
 
     async def mute_user(self, username: str) -> None:
+        self._validate_state_identity(username, "silent user")
         async with self._lifecycle_lock:
             proposed = set(self._silent_users)
             proposed.add(username)

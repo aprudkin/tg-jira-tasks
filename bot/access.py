@@ -13,24 +13,18 @@ class AccessPolicy:
     allowed_chat_ids: frozenset[int]
     allow_open_access: bool = False
 
-    def allows_user(self, user_id: int | None) -> bool:
-        """Missing senders are always denied; open access permits known senders."""
-        return user_id is not None and (
-            self.allow_open_access or user_id in self.allowed_user_ids
-        )
-
     def allows_message(
         self, user_id: int | None, chat_id: int, chat_type: object
     ) -> bool:
         """Authorize a command using both its sender and destination chat."""
-        if not self.allows_user(user_id):
+        if user_id is None:
             return False
 
         normalized_type = getattr(chat_type, "value", chat_type)
         if normalized_type == "private":
-            return chat_id > 0 and chat_id == user_id
+            return chat_id > 0 and chat_id == user_id and self.allows_delivery(chat_id)
         if normalized_type in {"group", "supergroup"}:
-            return chat_id in self.allowed_chat_ids
+            return user_id in self.allowed_user_ids and chat_id in self.allowed_chat_ids
         return False
 
     def allows_delivery(self, chat_id: int) -> bool:

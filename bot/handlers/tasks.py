@@ -526,6 +526,9 @@ async def cmd_silent(message: Message, command: CommandObject) -> None:
 
     try:
         await notification_service.mute_user(target_user)
+    except ValueError:
+        await message.answer("⚠️ Укажи корректное имя пользователя Jira.")
+        return
     except StateLoadError:
         await message.answer(STATE_LOAD_ERROR_MESSAGE)
         return
