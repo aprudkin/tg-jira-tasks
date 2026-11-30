@@ -1,4 +1,6 @@
-"""Secret-safe deployment configuration diagnostic."""
+"""Secret-safe production deployment configuration diagnostic."""
+
+from pathlib import Path
 
 from bot.config import settings
 
@@ -22,6 +24,10 @@ def main() -> int:
 
     if missing:
         print("Configuration invalid; missing or empty: " + ", ".join(missing))
+        return 1
+
+    if settings.state_file != Path("/app/data/sync_state.json"):
+        print("Configuration invalid: STATE_FILE must use the production snapshot path")
         return 1
 
     # Do not print values, lengths, URLs, user IDs, or token-derived data.

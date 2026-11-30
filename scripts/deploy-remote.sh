@@ -10,6 +10,7 @@ new_image=''
 old_image=''
 backup_dir=''
 changed=0
+compose_published=0
 snapshot_ready=0
 builder=''
 release=''
@@ -18,6 +19,21 @@ cleanup() {
   if [[ -n "$release" ]]; then rm -rf -- "$release" || true; fi
 }
 trap cleanup EXIT
+
+bot_container_ids() {
+  docker container ls --all --filter "name=^/${container}$" --format '{{.ID}}'
+}
+
+check_previous_state_file() {
+  local mismatch
+  # Settings keys are case-insensitive. Inspect emits only a marker, never env values.
+  mismatch=$(docker inspect --format \
+    '{{range .Config.Env}}{{if eq (lower (index (split . "=") 0)) "state_file"}}{{if ne (slice . 11) "/app/data/sync_state.json"}}unsupported{{end}}{{end}}{{end}}' "$1")
+  if [[ -n "$mismatch" ]]; then
+    echo 'Existing bot STATE_FILE does not use the production snapshot path; refusing to stop it' >&2
+    exit 1
+  fi
+}
 
 restore_state() {
   docker run --rm --network none --user 0 \
@@ -35,9 +51,17 @@ rollback() {
   echo 'Deployment failed after the bot was stopped; attempting rollback' >&2
   if ! docker rm -f "$container" >/dev/null 2>&1; then
     local remaining
-    if ! remaining=$(docker container ls --all --filter "name=^/${container}$" --format '{{.ID}}') \
+    if ! remaining=$(bot_container_ids) \
       || [[ -n "$remaining" ]]; then
       echo 'Cannot confirm candidate container is absent; refusing to restore state or start the previous image' >&2
+      exit 1
+    fi
+  fi
+
+  if ((compose_published)); then
+    if ! cp -p -- "$backup_dir/$COMPOSE_FILE" "$release/.compose-rollback" \
+      || ! mv -fT -- "$release/.compose-rollback" "$COMPOSE_FILE"; then
+      echo 'Could not restore the previous Compose configuration; refusing to restart the bot' >&2
       exit 1
     fi
   fi
@@ -68,7 +92,7 @@ rollback() {
   if ((restore_status != 0 || start_status != 0)); then
     echo 'Automatic rollback did not complete; the bot remains stopped or unhealthy' >&2
   else
-    echo 'Previous image and pre-deploy state restored; duplicate events remain possible under at-least-once delivery' >&2
+    echo 'Previous image and Compose configuration restored; duplicate events remain possible under at-least-once delivery' >&2
   fi
   exit 1
 }
@@ -98,8 +122,11 @@ main() {
   [[ "$revision" =~ ^[0-9a-f]{40}$ ]] \
     || { echo 'Invalid deployment revision metadata' >&2; exit 1; }
   new_image="tg-jira-tasks-bot:${revision}"
-  if docker inspect "$container" >/dev/null 2>&1; then
-    old_image=$(docker inspect --format '{{.Image}}' "$container")
+  local previous_container
+  previous_container=$(bot_container_ids)
+  if [[ -n "$previous_container" ]]; then
+    check_previous_state_file "$previous_container"
+    old_image=$(docker inspect --format '{{.Image}}' "$previous_container")
   fi
 
   builder="tg-jira-deploy-${revision:0:12}-$$"
@@ -108,15 +135,14 @@ main() {
     --driver-opt cpu-quota=200000 --bootstrap >/dev/null
   docker buildx build --builder "$builder" --load -t "$new_image" "$release"
 
-  # Keep the production Compose path stable, including resolution of runtime.env.
-  cp -- "$release/$COMPOSE_FILE" "$release/.compose-next"
-  mv -fT -- "$release/.compose-next" "$COMPOSE_FILE"
-  BOT_IMAGE="$new_image" docker compose run --rm --no-deps \
-    --entrypoint python bot -m bot.config_check
+  # Use the candidate's effective environment without replacing the live Compose file.
+  BOT_IMAGE="$new_image" docker compose --project-directory "$PWD" \
+    -f "$release/$COMPOSE_FILE" run --rm --no-deps --entrypoint python bot -m bot.config_check
 
   backup_dir="$remote/backups/${revision}-$(date -u +%Y%m%dT%H%M%SZ)-${attempt}"
   mkdir -p "$backup_dir"
   chmod 700 "$remote/backups" "$backup_dir"
+  cp -p -- "$COMPOSE_FILE" "$backup_dir/$COMPOSE_FILE"
   trap on_error ERR
 
   # Stop exactly the bot service before taking the rollback snapshot. Other services are untouched.
@@ -152,6 +178,8 @@ main() {
       rm -f "$probe"
     '
 
+  mv -fT -- "$release/$COMPOSE_FILE" "$COMPOSE_FILE"
+  compose_published=1
   BOT_IMAGE="$new_image" docker compose up -d --no-deps --no-build --force-recreate bot
   python3 "$release/scripts/wait_for_startup.py" "$container" --timeout "$wait_timeout"
 

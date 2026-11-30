@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -180,6 +181,36 @@ def test_configuration_diagnostic_does_not_echo_sensitive_values():
     assert invalid_users not in output
 
 
+@pytest.mark.parametrize(
+    "state_file",
+    [None, "/app/data/sync_state.json", "/app/data/private-state.json"],
+)
+def test_configuration_diagnostic_checks_production_state_path(state_file, tmp_path):
+    env = {
+        "TELEGRAM_TOKEN": "fixture",
+        "JIRA_URL": "https://jira.example.invalid",
+        "JIRA_PAT": "fixture",
+        "ALLOWED_USERS": "123",
+        "PYTHONPATH": str(ROOT),
+    }
+    if state_file is not None:
+        env["STATE_FILE"] = state_file
+    result = subprocess.run(
+        [sys.executable, "-m", "bot.config_check"],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if state_file == "/app/data/private-state.json":
+        assert result.returncode == 1
+        assert "STATE_FILE must use the production snapshot path" in result.stdout
+        assert state_file not in result.stdout + result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
 class Clock:
     def __init__(self):
         self.now = 0.0
@@ -351,17 +382,26 @@ esac
     assert "current start reached polling" in result.stdout
 
 
+PREVIOUS_COMPOSE = "previous compose"
+BROKEN_COMPOSE = "command: missing-program"
+PREVIOUS_START = f"COMPOSE_UP image=sha256:previous-image config={PREVIOUS_COMPOSE}"
+
+
 def _run_remote_deploy_fixture(tmp_path, scenario: str):
     remote = tmp_path / "remote"
     attempt = "1" * 32
     contender = "2" * 32
     release = remote / f".release-{attempt}"
     competing_release = remote / f".release-{contender}"
-    for directory, revision in ((release, "a" * 40), (competing_release, "b" * 40)):
+    candidate_compose = BROKEN_COMPOSE if scenario == "invalid-command" else "a" * 40
+    for directory, revision, config in (
+        (release, "a" * 40, candidate_compose),
+        (competing_release, "b" * 40, "b" * 40),
+    ):
         (directory / "scripts").mkdir(parents=True)
         (directory / ".deploy-revision").write_text(revision + "\n")
-        (directory / "docker-compose.nc.yml").write_text(revision + "\n")
-    (remote / "docker-compose.nc.yml").write_text("previous compose\n")
+        (directory / "docker-compose.nc.yml").write_text(config + "\n")
+    (remote / "docker-compose.nc.yml").write_text(PREVIOUS_COMPOSE + "\n")
     log = tmp_path / "commands.log"
     wait_count = tmp_path / "wait-count"
     fake_bin = tmp_path / "bin"
@@ -386,23 +426,47 @@ case "$*" in
     echo STATE_RESTORE >> "$FAKE_LOG"
     test "$SCENARIO" != restore-failure
     ;;
-  'compose up'*) echo "COMPOSE_UP image=${BOT_IMAGE:-unset}" >> "$FAKE_LOG" ;;
-  'compose stop'*) echo COMPOSE_STOP >> "$FAKE_LOG" ;;
+  'compose --project-directory '*)
+    [[ "$3" == "$DEPLOY_REMOTE" && "$4" == -f && "$6" == run ]]
+    [[ "$*" == *'--entrypoint python bot -m bot.config_check' ]]
+    echo "CONFIG_CHECK config=$(cat "$5") live=$(cat "$COMPOSE_FILE")" >> "$FAKE_LOG"
+    if [[ "$SCENARIO" == candidate-state-path ]]; then
+      echo 'Configuration invalid: STATE_FILE must use the production snapshot path'
+      exit 1
+    fi
+    ;;
+  'compose up'*)
+    config=$(cat "$COMPOSE_FILE")
+    echo "COMPOSE_UP image=${BOT_IMAGE:-unset} config=$config" >> "$FAKE_LOG"
+    [[ "$config" != 'command: missing-program' ]]
+    ;;
+  'compose stop'*) echo "COMPOSE_STOP config=$(cat "$COMPOSE_FILE")" >> "$FAKE_LOG" ;;
   'rm -f'*)
+    if [[ "$SCENARIO" == invalid-command ]]; then
+      [[ $(cat "$COMPOSE_FILE") == 'command: missing-program' ]]
+    fi
     echo CONTAINER_REMOVE >> "$FAKE_LOG"
     [[ "$SCENARIO" != remove-* ]]
     ;;
   'container ls --all --filter name=^/tg-jira-bot$ --format {{.ID}}')
-    case "$SCENARIO" in
-      remove-running) echo running-candidate ;;
-      remove-unknown) exit 1 ;;
-      remove-absent) : ;;
-      *) exit 2 ;;
-    esac
+    if ! grep -q '^CONTAINER_REMOVE$' "$FAKE_LOG" 2>/dev/null; then
+      echo previous-container
+    else
+      case "$SCENARIO" in
+        remove-running) echo running-candidate ;;
+        remove-unknown) exit 1 ;;
+        remove-absent) : ;;
+        *) exit 2 ;;
+      esac
+    fi
     ;;
   'container ls'*) exit 2 ;;
   'ps '*) echo fixture-container ;;
   *'{{.Image}}'*) echo sha256:previous-image ;;
+  *'.Config.Env'*)
+    [[ "${*: -1}" == previous-container ]]
+    if [[ "$SCENARIO" == previous-state-path ]]; then echo unsupported; fi
+    ;;
   *'{{.Config.User}}'*) echo 10001:10001 ;;
   'inspect '*) : ;;
   *) : ;;
@@ -467,6 +531,9 @@ def test_remote_deploy_success_starts_one_new_container(tmp_path):
     assert not release.exists()
     assert commands.count("STATE_BACKUP") == 1
     assert commands.count("STATE_RESTORE") == 0
+    assert f"CONFIG_CHECK config={'a' * 40} live={PREVIOUS_COMPOSE}" in commands
+    assert f"COMPOSE_STOP config={PREVIOUS_COMPOSE}" in commands
+    assert (release.parent / "docker-compose.nc.yml").read_text() == "a" * 40 + "\n"
     assert sum(command.startswith("COMPOSE_UP") for command in commands) == 1
     assert commands.count("WAIT") == 1
 
@@ -477,7 +544,34 @@ def test_remote_startup_failure_restores_snapshot_before_previous_image(tmp_path
     assert result.returncode != 0
     assert commands.count("STATE_RESTORE") == 1
     assert sum(command.startswith("COMPOSE_UP") for command in commands) == 2
-    assert commands[-2:] == ["COMPOSE_UP image=sha256:previous-image", "WAIT"]
+    assert commands[-2:] == [PREVIOUS_START, "WAIT"]
+
+
+def test_rollback_starts_previous_image_with_previous_compose_after_bad_command(tmp_path):
+    result, commands = _run_remote_deploy_fixture(tmp_path, "invalid-command")
+
+    assert result.returncode != 0
+    assert f"CONFIG_CHECK config={BROKEN_COMPOSE} live={PREVIOUS_COMPOSE}" in commands
+    assert commands[-5:] == [
+        f"COMPOSE_UP image=tg-jira-tasks-bot:{'a' * 40} config={BROKEN_COMPOSE}",
+        "CONTAINER_REMOVE",
+        "STATE_RESTORE",
+        PREVIOUS_START,
+        "WAIT",
+    ]
+    remote = tmp_path / "remote"
+    assert (remote / "docker-compose.nc.yml").read_text() == PREVIOUS_COMPOSE + "\n"
+
+
+@pytest.mark.parametrize("scenario", ["previous-state-path", "candidate-state-path"])
+def test_deploy_rejects_nonstandard_state_path_before_stopping_bot(tmp_path, scenario):
+    result, commands = _run_remote_deploy_fixture(tmp_path, scenario)
+
+    assert result.returncode != 0
+    assert "STATE_FILE" in result.stdout + result.stderr
+    assert not any(command.startswith(("COMPOSE_STOP", "COMPOSE_UP", "STATE_")) for command in commands)
+    assert "CONTAINER_REMOVE" not in commands
+    assert (tmp_path / "remote" / "docker-compose.nc.yml").read_text() == PREVIOUS_COMPOSE + "\n"
 
 
 def test_remote_backup_failure_restarts_old_image_without_restore(tmp_path):
@@ -486,7 +580,7 @@ def test_remote_backup_failure_restarts_old_image_without_restore(tmp_path):
     assert result.returncode != 0
     assert commands.count("STATE_BACKUP") == 1
     assert commands.count("STATE_RESTORE") == 0
-    assert commands.count("COMPOSE_UP image=sha256:previous-image") == 1
+    assert commands.count(PREVIOUS_START) == 1
     assert "leaving the untouched state in place" in result.stderr
 
 
@@ -495,7 +589,7 @@ def test_remote_restore_failure_keeps_previous_image_stopped(tmp_path):
 
     assert result.returncode != 0
     assert commands.count("STATE_RESTORE") == 1
-    assert commands.count("COMPOSE_UP image=sha256:previous-image") == 0
+    assert sum(command.startswith("COMPOSE_UP") for command in commands) == 1
     assert "refusing to start the previous image" in result.stderr
 
 
@@ -506,8 +600,8 @@ def test_rollback_does_not_touch_state_without_proof_candidate_is_gone(tmp_path,
     assert result.returncode != 0
     assert commands[-1] == "CONTAINER_REMOVE"
     assert "STATE_RESTORE" not in commands
-    assert "COMPOSE_UP image=sha256:previous-image" not in commands
     assert "Cannot confirm candidate container is absent" in result.stderr
+    assert PREVIOUS_START not in commands
 
 
 def test_rollback_restores_if_failed_removal_left_no_candidate(tmp_path):
@@ -515,7 +609,7 @@ def test_rollback_restores_if_failed_removal_left_no_candidate(tmp_path):
 
     assert result.returncode != 0
     assert commands[-4:] == [
-        "CONTAINER_REMOVE", "STATE_RESTORE", "COMPOSE_UP image=sha256:previous-image", "WAIT"
+        "CONTAINER_REMOVE", "STATE_RESTORE", PREVIOUS_START, "WAIT"
     ]
 
 
@@ -526,12 +620,12 @@ def test_concurrent_deploy_cannot_build_or_switch_during_readiness_and_rollback(
     contender_error = (tmp_path / "contender.stderr").read_text()
     assert "Another deployment holds the deploy lock" in contender_error
     assert sum(command.startswith("BUILD ") for command in commands) == 1
-    assert commands.count("COMPOSE_STOP") == 1
     assert "ROLLBACK_WITHOUT_LOCK" not in commands
-    assert commands[-3:] == ["STATE_RESTORE", "COMPOSE_UP image=sha256:previous-image", "WAIT"]
+    assert commands.count(f"COMPOSE_STOP config={PREVIOUS_COMPOSE}") == 1
     remote = tmp_path / "remote"
-    assert (remote / "docker-compose.nc.yml").read_text() == "a" * 40 + "\n"
+    assert commands[-3:] == ["STATE_RESTORE", PREVIOUS_START, "WAIT"]
     assert not (remote / (".release-" + "2" * 32)).exists()
+    assert (remote / "docker-compose.nc.yml").read_text() == PREVIOUS_COMPOSE + "\n"
 
 
 def test_startup_wait_rejects_exit_without_historical_log_match():
