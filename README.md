@@ -90,9 +90,9 @@ Compose запускает бота и хранит состояние увед�
 
 - Cloud использует `enhanced_search_issues` с page token; Data Center — обычный offset search. Jira-клиент создаётся лениво и сетевые вызовы выполняются вне event loop.
 - Поиски читают все страницы в ограниченных пределах и проверяют прогресс пагинации. Интерактивный список ограничен 500 задачами, event poll — 2000 задачами; превышение лимита, malformed metadata или незавершённая страница дают ошибку вместо частичного результата.
-- `/stats` получает Data Center `total` минимальным запросом. Cloud считает уникальные задачи по token pages, максимум 10 000 задач и 100 страниц; при недоказанной полноте счётчик не показывается.
+- `/stats` получает Data Center `total` минимальным запросом. Cloud считает по уникальным Jira ID, даже если ответ не содержит ключей задач: до 10 000 задач и 100 страниц. При недоказанной полноте счётчик не показывается.
 - Если блок комментариев отсутствует или усечён, бот дочитывает его отдельными offset-запросами. Для такого changelog продолжение поддерживается в Cloud; в Data Center опрос завершается ошибкой. Повтор или пропуск ID в истории и нечитаемая дата события также блокируют продвижение курсора.
-- На одну задачу читается не более 5000 записей history, на poll — не более 20 000. Неполный search/history не продвигает cursor.
+- Poll обрабатывает задачи и историю постранично: не более 5000 комментариев или записей changelog одной задачи и 20 000 записей истории суммарно. Если бюджет превышен, опрос останавливается без отправки частичных уведомлений и без продвижения курсора.
 - События: создание задачи, комментарий на незакрытой задаче, смена статуса и назначение на tracked user. Jira-событие, которое стало видимо в search позже десятиминутного overlap, может быть пропущено.
 
 Точные границы и восстановление описаны в [ARCHITECTURE.md](ARCHITECTURE.md) и [ADR-0003](docs/adr/0003-utc-event-window.md).
@@ -108,9 +108,9 @@ task security
 docker compose build
 ```
 
-`task test` запускает полный pytest suite с fake Jira/Telegram и временным state, без production-секретов. `task security` запускает Bandit и audit экспортированных runtime-зависимостей. `docker compose build` проверяет сборку образа без production-секретов и не запускает контейнеры.
+`task test` запускает полный pytest suite с fake Jira/Telegram и временным state, без production-секретов. Локальный `task security` запускает Bandit и `pip-audit` для зафиксированных runtime-зависимостей; отдельно запустить Bandit можно через `task security:code`. `docker compose build` проверяет сборку образа без production-секретов и не запускает контейнеры.
 
-GitHub Actions на каждый push и pull request повторяет locked install, полный test suite, security checks и Docker build, а также проверяет непривилегированного runtime user. Production deployment работает только с закоммиченным `HEAD`; безопасный порядок, readiness и rollback описаны в [DEPLOY.md](DEPLOY.md).
+GitHub Actions на каждый push и pull request выполняет locked install, тесты, Bandit и Docker build с проверкой непривилегированного runtime user. Аудит зависимостей выполняется локально через `task security`. Production deployment работает только с закоммиченным `HEAD`; безопасный порядок, readiness и rollback описаны в [DEPLOY.md](DEPLOY.md).
 
 ### Контролируемое обновление зависимостей
 

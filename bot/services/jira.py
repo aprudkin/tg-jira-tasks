@@ -85,6 +85,7 @@ def _offset_pages(
         if not rows and not complete:
             raise IncompleteJiraDataError(f"{context} returned an empty page before total")
         yield rows
+        del rows, response
         if complete:
             return
         start_at = end
@@ -329,6 +330,7 @@ class JiraService:
                     raise IncompleteJiraDataError("Jira Cloud search returned a repeated page token")
                 seen_tokens.add(next_token)
             yield issues
+            del issues, response
             if next_token is None:
                 return
             token = next_token
@@ -337,7 +339,6 @@ class JiraService:
     def _count_cloud_issues(self, jql: str) -> int:
         """Считает Cloud-результат по token-pages без тяжёлых полей и partial-ответов."""
         seen_ids: set[str] = set()
-        seen_keys: set[str] = set()
         for issues in self._cloud_issue_pages(
             self._stable_jql(jql), fields=[], page_limit=self.COUNT_PAGE_LIMIT
         ):
@@ -345,15 +346,11 @@ class JiraService:
                 if not isinstance(issue, dict):
                     raise IncompleteJiraDataError("Jira count returned a malformed issue")
                 issue_id = issue.get("id")
-                issue_key = issue.get("key")
                 if not isinstance(issue_id, str) or not issue_id.strip():
                     raise IncompleteJiraDataError("Jira count returned an issue without an ID")
-                if not isinstance(issue_key, str) or not issue_key.strip():
-                    raise IncompleteJiraDataError("Jira count returned an issue without a key")
-                if issue_id in seen_ids or issue_key in seen_keys:
+                if issue_id in seen_ids:
                     raise IncompleteJiraDataError("Jira count returned a duplicate issue")
                 seen_ids.add(issue_id)
-                seen_keys.add(issue_key)
                 if len(seen_ids) > self.COUNT_ISSUE_LIMIT:
                     raise IncompleteJiraDataError(
                         f"Jira count exceeded {self.COUNT_ISSUE_LIMIT} issues"
@@ -392,15 +389,15 @@ class JiraService:
             return f"{jql}, key ASC"
         return f"{jql} ORDER BY key ASC"
 
-    def _search_issue_pages(
+    def _iter_issues(
         self,
         jql: str,
         *,
         fields: list[str],
         limit: int,
         expand: str | None = None,
-    ) -> list:
-        """Читает Cloud token-pages или DC offset-pages, не возвращая неполный результат."""
+    ) -> Iterator[Issue]:
+        """Validate each search page and yield its issues before fetching the next."""
         jql = self._stable_jql(jql)
         client = self.client
         is_cloud = getattr(client, "_is_cloud", False) is True
@@ -420,7 +417,6 @@ class JiraService:
                 result_limit=limit,
             )
 
-        issues: list[Issue] = []
         seen_ids: set[str] = set()
         seen_keys: set[str] = set()
         raw_count = 0
@@ -428,7 +424,7 @@ class JiraService:
             raw_count += len(page)
             if raw_count > limit:
                 raise IncompleteJiraDataError(f"Jira search exceeded {limit} issues")
-            previous_size = len(issues)
+            added = False
             for raw in page:
                 if not isinstance(raw, dict):
                     raise IncompleteJiraDataError("Jira search returned a malformed issue")
@@ -442,13 +438,16 @@ class JiraService:
                 if issue_id in seen_ids or key in seen_keys:
                     if not is_cloud:
                         raise IncompleteJiraDataError("Jira search returned a duplicate issue")
+                    del raw
                     continue
                 seen_ids.add(issue_id)
                 seen_keys.add(key)
-                issues.append(Issue(client._options, client._session, raw))
-            if page and len(issues) == previous_size:
+                added = True
+                yield Issue(client._options, client._session, raw)
+                del raw
+            if page and not added:
                 raise IncompleteJiraDataError("Jira search page did not add any issues")
-        return issues
+            del page
 
     def _search_issues(self, jql: str, include_assignee: bool = False) -> list[JiraTask]:
         """Выполняет полный ограниченный поиск задач и возвращает JiraTask."""
@@ -456,7 +455,7 @@ class JiraService:
         if include_assignee:
             fields.append("assignee")
 
-        issues = self._search_issue_pages(
+        issues = self._iter_issues(
             jql,
             fields=fields,
             limit=self.INTERACTIVE_RESULT_LIMIT,
@@ -541,13 +540,13 @@ class JiraService:
             cutoff = (since - datetime(1970, 1, 1)) // timedelta(milliseconds=1)
         jql = f"{scope} AND updated >= {cutoff} ORDER BY updated DESC"
 
-        issues = self._search_issue_pages(
+        issues = self._iter_issues(
             jql,
             fields=["key", "summary", "status", "comment", "assignee", "created", "reporter"],
             limit=self.EVENT_ISSUE_LIMIT,
             expand="changelog",
         )
-        history_count = 0
+        history_remaining = self.HISTORY_LIMIT_PER_POLL
 
         for issue in issues:
             issue_url = f"{settings.jira_url}/browse/{issue.key}"
@@ -578,12 +577,12 @@ class JiraService:
             # Проверяем комментарии (только для открытых задач)
             is_closed = issue.fields.status.name in status.CLOSED_GROUP
             if not is_closed:
-                comments = self._complete_comments(issue)
-                history_count += len(comments)
-                self._check_poll_history_limit(history_count)
-                for comment in comments:
+                limit = min(history_remaining, self.HISTORY_LIMIT_PER_ISSUE)
+                for comment in self._iter_comments(issue, limit):
+                    history_remaining -= 1
                     comment_created = self._parse_jira_datetime(getattr(comment, "created", None))
                     if not since < comment_created <= until:
+                        del comment
                         continue
 
                     author_name = getattr(comment.author, "name", "") or getattr(comment.author, "accountId", "")
@@ -603,14 +602,15 @@ class JiraService:
                         details=body,
                         timestamp=comment_created,
                     ))
+                    del comment
 
             # Проверяем changelog на изменения статуса и назначения
-            histories = self._complete_changelog(issue)
-            history_count += len(histories)
-            self._check_poll_history_limit(history_count)
-            for history in histories:
+            limit = min(history_remaining, self.HISTORY_LIMIT_PER_ISSUE)
+            for history in self._iter_changelog(issue, limit):
+                history_remaining -= 1
                 history_created = self._parse_jira_datetime(getattr(history, "created", None))
                 if not since < history_created <= until:
+                    del history
                     continue
 
                 author_name = getattr(history.author, "name", "") or getattr(history.author, "accountId", "")
@@ -647,11 +647,16 @@ class JiraService:
                             details=assigned_details,
                             timestamp=history_created,
                         ))
+                    del item
+                del history
+            # The next fetch must not keep the last expanded issue alive.
+            del issue
         # Несколько changelog items одной записи могут дать тот же event ID.
         unique_events = {(event.issue_key, event.id): event for event in events}
         return sorted(unique_events.values(), key=lambda event: (event.timestamp, event.issue_key, event.id))
 
-    def _embedded_history(self, container, key: str, context: str) -> list | None:
+    @staticmethod
+    def _embedded_history(container, key: str, context: str, limit: int) -> list | None:
         """Return a full embedded collection, or require a separate read."""
         items = getattr(container, key, None)
         total = getattr(container, "total", None)
@@ -660,10 +665,10 @@ class JiraService:
             raise IncompleteJiraDataError(f"{context} returned an invalid total")
         if start_at is not None and (type(start_at) is not int or start_at < 0):
             raise IncompleteJiraDataError(f"{context} returned an invalid offset")
-        if (total is not None and total > self.HISTORY_LIMIT_PER_ISSUE) or (
-            isinstance(items, list) and len(items) > self.HISTORY_LIMIT_PER_ISSUE
+        if (total is not None and total > limit) or (
+            isinstance(items, list) and len(items) > limit
         ):
-            raise IncompleteJiraDataError(f"{context} exceeded {self.HISTORY_LIMIT_PER_ISSUE} records")
+            raise IncompleteJiraDataError(f"{context} exceeded {limit} records")
         if not isinstance(items, list) or total is None or start_at is None:
             return None
         if start_at + len(items) > total:
@@ -675,55 +680,55 @@ class JiraService:
             _remember_history_id(getattr(item, "id", None), seen_ids, context)
         return items
 
-    def _complete_comments(self, issue) -> list:
+    def _iter_comments(self, issue: Issue, limit: int) -> Iterator:
         embedded = self._embedded_history(
-            getattr(issue.fields, "comment", None), "comments", f"Comments for {issue.key}"
+            getattr(issue.fields, "comment", None), "comments", f"Comments for {issue.key}", limit
         )
         if embedded is not None:
-            return embedded
-        return self._fetch_offset_history(issue.key, "comment", "comments")
+            return iter(embedded)
+        return self._iter_offset_history(issue.key, "comment", "comments", limit=limit)
 
-    def _complete_changelog(self, issue) -> list:
+    def _iter_changelog(self, issue: Issue, limit: int) -> Iterator:
         embedded = self._embedded_history(
-            getattr(issue, "changelog", None), "histories", f"Changelog for {issue.key}"
+            getattr(issue, "changelog", None), "histories", f"Changelog for {issue.key}", limit
         )
         if embedded is not None:
-            return embedded
+            return iter(embedded)
         if getattr(self.client, "_is_cloud", False) is True:
-            return self._fetch_offset_history(issue.key, "changelog", "values")
+            return self._iter_offset_history(issue.key, "changelog", "values", limit=limit)
         raise IncompleteJiraDataError(
             f"Changelog for {issue.key} is missing or incomplete "
             "and Jira Data Center has no supported continuation"
         )
 
-    def _fetch_offset_history(self, issue_key: str, resource: str, items_key: str) -> list:
-        """Читает offset-pages history через изолированный raw REST adapter."""
+    def _iter_offset_history(
+        self, issue_key: str, resource: str, items_key: str, *, limit: int
+    ) -> Iterator:
+        """Stream history with the remaining poll budget as a hard cap."""
         client = self.client
         context = f"{resource} for {issue_key}"
-        items: list = []
         seen_ids: set[str] = set()
         for page in _offset_pages(
             lambda start_at: client._get_json(
                 f"issue/{issue_key}/{resource}",
-                params={"startAt": start_at, "maxResults": self.PAGE_SIZE},
+                params={
+                    "startAt": start_at,
+                    # Request one row to confirm an empty collection when the budget is zero.
+                    "maxResults": min(self.PAGE_SIZE, max(1, limit - start_at)),
+                },
             ),
             key=items_key,
             context=context,
             page_limit=self.HISTORY_PAGE_LIMIT,
-            result_limit=self.HISTORY_LIMIT_PER_ISSUE,
+            result_limit=limit,
         ):
             for raw in page:
                 if not isinstance(raw, dict):
                     raise IncompleteJiraDataError(f"{context} returned a malformed record")
                 _remember_history_id(raw.get("id"), seen_ids, context)
-                items.append(dict2resource(raw, options=client._options, session=client._session))
-        return items
-
-    def _check_poll_history_limit(self, count: int) -> None:
-        if count > self.HISTORY_LIMIT_PER_POLL:
-            raise IncompleteJiraDataError(
-                f"Jira history exceeded {self.HISTORY_LIMIT_PER_POLL} records in one poll"
-            )
+                yield dict2resource(raw, options=client._options, session=client._session)
+                del raw
+            del page
 
     @staticmethod
     def _parse_jira_datetime(value: object) -> datetime:

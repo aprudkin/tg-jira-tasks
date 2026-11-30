@@ -1,6 +1,7 @@
 """Контрактные тесты пагинации Jira Cloud/Data Center без сетевых запросов."""
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
+from weakref import ref
 
 import pytest
 
@@ -135,11 +136,7 @@ def test_empty_data_center_page_before_total_fails_closed():
     client.search_issues.return_value = _dc_page([], total=101)
 
     with pytest.raises(IncompleteJiraDataError, match="empty page before total"):
-        _service(client)._search_issue_pages(
-            "assignee = currentUser()",
-            fields=["key"],
-            limit=500,
-        )
+        _service(client)._search_issues("assignee = currentUser()")
 
 
 def test_empty_cloud_page_with_continuation_fails_closed():
@@ -148,11 +145,7 @@ def test_empty_cloud_page_with_continuation_fails_closed():
     client.enhanced_search_issues.return_value = _cloud_page([], next_token="another-page")
 
     with pytest.raises(IncompleteJiraDataError, match="empty continuation page"):
-        _service(client)._search_issue_pages(
-            "assignee = currentUser()",
-            fields=["key"],
-            limit=500,
-        )
+        _service(client)._search_issues("assignee = currentUser()")
 
 
 def test_interactive_limit_fails_without_returning_partial_tasks():
@@ -317,7 +310,7 @@ def test_empty_history_page_before_total_fails_closed():
     }
 
     with pytest.raises(IncompleteJiraDataError, match="empty page before total"):
-        _service(client)._fetch_offset_history("ABC-1", "comment", "comments")
+        list(_service(client)._iter_offset_history("ABC-1", "comment", "comments", limit=1))
 
 
 def test_complete_embedded_history_still_obeys_per_issue_limit():
@@ -373,6 +366,74 @@ async def test_incomplete_history_does_not_deliver_or_advance_cursor(
 
     await service.check_now()
 
+    assert channel.last_check == SINCE
+    assert state_path.read_bytes() == original
+    service._bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+def test_poll_releases_expanded_issue_before_fetching_next_search_page(cloud):
+    class ExpandedIssue(dict):
+        pass
+
+    client = MagicMock()
+    client._is_cloud = cloud
+    client.current_user.return_value = "me"
+    first_issue_ref = None
+
+    def search(_jql, *, startAt=0, nextPageToken=None, **_):
+        nonlocal first_issue_ref
+        if startAt or nextPageToken is not None:
+            assert first_issue_ref is not None and first_issue_ref() is None
+            issue = _event_issue(
+                comments=[_comment("c2")], comment_total=1, histories=[], history_total=0
+            )
+            issue.update(id="2", key="ABC-2")
+            return _cloud_page([issue]) if cloud else _dc_page([issue], start_at=startAt, total=2)
+        issue = ExpandedIssue(_event_issue(
+            comments=[_comment("c1")], comment_total=1, histories=[], history_total=0
+        ))
+        first_issue_ref = ref(issue)
+        return _cloud_page([issue], next_token="next") if cloud else _dc_page([issue], total=2)
+
+    client.enhanced_search_issues.side_effect = search
+    client.search_issues.side_effect = search
+    result = _service(client)._get_events_since_sync(SINCE, until=SINCE + timedelta(days=2))
+
+    assert [event.id for event in result] == ["comment_c1", "comment_c2"]
+
+
+@pytest.mark.parametrize("embedded", [True, False])
+async def test_poll_history_budget_stops_search_and_history_pagination(
+    state_path, monkeypatch, embedded
+):
+    monkeypatch.setattr(JiraService, "HISTORY_LIMIT_PER_POLL", 2)
+    monkeypatch.setattr(nots, "utc_now_naive", lambda: SINCE + timedelta(days=2))
+    client = MagicMock()
+    client._is_cloud = True
+    client.current_user.return_value = "me"
+    first = _event_issue(
+        comments=[_comment("c1")], comment_total=1,
+        histories=[_history("h1"), _history("h2")] if embedded else [],
+        history_total=2 if embedded else None,
+    )
+    client.enhanced_search_issues.return_value = _cloud_page([first], next_token="unused")
+    client._get_json.return_value = {
+        "startAt": 0, "total": 2, "isLast": False, "values": [_history("h1")],
+    }
+    service, channel = _poll_service(client, state_path)
+    await service._save_state()
+    original = state_path.read_bytes()
+
+    await service.check_now()
+
+    assert client.enhanced_search_issues.call_count == 1
+    if embedded:
+        client._get_json.assert_not_called()
+    else:
+        client._get_json.assert_called_once_with(
+            "issue/ABC-1/changelog", params={"startAt": 0, "maxResults": 1}
+        )
     assert channel.last_check == SINCE
     assert state_path.read_bytes() == original
     service._bot.send_message.assert_not_awaited()

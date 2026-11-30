@@ -23,12 +23,17 @@ tasks:
   security:
     desc: Run locked static and runtime dependency security checks
     cmds:
-      - uv run --locked --group dev bandit -r bot
+      - task: security:code
       - |
         requirements_file="$(mktemp)"
         trap 'rm -f "$requirements_file"' EXIT
         uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file "$requirements_file" > /dev/null
         uv run --locked --group dev pip-audit --requirement "$requirements_file" --disable-pip
+
+  security:code:
+    desc: Run Bandit on the application code
+    cmds:
+      - uv run --locked --group dev bandit -r bot
 
   status:
     desc: Show status of the bot stack

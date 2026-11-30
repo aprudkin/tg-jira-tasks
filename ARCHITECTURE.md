@@ -54,7 +54,7 @@ Every list operation either returns a result whose completeness was established 
 |---|---|
 | Interactive task list | 500 issues, at most 100 search pages |
 | Notification candidate search | 2000 issues, at most 100 search pages |
-| Cloud counter | 10 000 unique issues, at most 100 token pages |
+| Cloud counter | 10 000 unique Jira IDs, at most 100 token pages |
 | Data Center counter | One minimal-field request; validates server `total` |
 | One issue's comments or changelog | 5000 records, at most 100 continuation pages |
 | All history processed by one poll | 20 000 records |
@@ -67,6 +67,10 @@ changelog that cannot be proven complete aborts the poll: this implementation
 has no supported continuation. Inconsistent history pages, missing or duplicate
 record IDs, and unreadable event timestamps also abort the poll without
 advancing its cursor.
+
+The poll consumes expanded issue pages and history pages incrementally. It checks
+the remaining history budget before following a continuation and keeps only the
+events to deliver after a complete fetch.
 
 For notification candidates, the personal channel JQL covers assignee, reporter and watcher scopes for `currentUser()`. A colleague channel is deliberately assignee-only. Exact event timestamps, not the JQL candidate boundary, determine inclusion. Extracted event kinds are issue creation, comments on currently non-closed issues, status changes and assignments to the channel's tracked user.
 
@@ -120,4 +124,9 @@ uv sync --locked --group dev
 task test
 ```
 
-GitHub Actions runs locked tests and security checks plus a secret-free Docker build on pushes and pull requests. Deployment is not a CI side effect: the documented workflow packages committed `HEAD`, protects `.env` and the state volume, backs up and validates state, restarts one bot container, waits for a fresh polling marker, and rolls back on failure. See [DEPLOY.md](DEPLOY.md) for the operational contract.
+GitHub Actions runs locked tests, Bandit and a secret-free Docker build on
+pushes and pull requests. Run `task security` locally for Bandit and the runtime
+dependency audit. Deployment is not a CI side effect: the documented workflow
+packages committed `HEAD`, protects `.env` and the state volume, backs up and
+validates state, restarts one bot container, waits for a fresh polling marker,
+and rolls back on failure. See [DEPLOY.md](DEPLOY.md) for the operational contract.

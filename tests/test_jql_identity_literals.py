@@ -52,7 +52,7 @@ def test_colleague_event_query_uses_escaped_identity_literal(monkeypatch):
         captured["jql"] = jql
         return []
 
-    monkeypatch.setattr(service, "_search_issue_pages", fake_search)
+    monkeypatch.setattr(service, "_iter_issues", fake_search)
     service._get_events_since_sync(
         datetime(2026, 1, 1, 12, 0),
         target='user"name\\account',

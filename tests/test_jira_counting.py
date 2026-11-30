@@ -42,7 +42,7 @@ def test_data_center_count_uses_single_minimal_request(total, issues):
 
 @pytest.mark.parametrize("total", [0, 1, 1001])
 def test_cloud_count_reads_every_minimal_token_page_without_total(total):
-    all_issues = [_raw_issue(index) for index in range(total)]
+    all_issues = [{"id": str(index)} for index in range(total)]
     client = MagicMock()
     client._is_cloud = True
 
@@ -81,8 +81,8 @@ def test_cloud_count_rejects_duplicate_issue_instead_of_returning_wrong_total():
     client = MagicMock()
     client._is_cloud = True
     client.enhanced_search_issues.side_effect = [
-        {"issues": [_raw_issue(1)], "nextPageToken": "page-2", "isLast": False},
-        {"issues": [_raw_issue(1)], "isLast": True},
+        {"issues": [{"id": "1"}], "nextPageToken": "page-2", "isLast": False},
+        {"issues": [{"id": "1"}], "isLast": True},
     ]
 
     with pytest.raises(IncompleteJiraDataError, match="duplicate issue"):
