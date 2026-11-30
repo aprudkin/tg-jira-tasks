@@ -20,7 +20,7 @@ from bot.access import AccessPolicy, access_policy
 from bot.config import settings
 from bot.intervals import validate_interval
 from bot.render import issue_ref, split_message
-from bot.services.jira import jira_service, JiraEvent, utc_now_naive
+from bot.services.jira import JiraEvent, jira_service, log_jira_failure, utc_now_naive
 
 logger = logging.getLogger(__name__)
 
@@ -642,8 +642,8 @@ class NotificationService:
         # каналами должно продолжаться. Неудачная проба теперь не оставляет пустую привязку.
         try:
             has_visible_tasks = await self._jira.has_visible_assigned_tasks(user)
-        except Exception:
-            logger.exception("track probe failed for %s", user)
+        except Exception as error:
+            log_jira_failure(logger, error, "Jira track probe failed")
             return TrackOutcome("probe_failed")
 
         async with self._lifecycle_lock:
@@ -719,6 +719,10 @@ class NotificationService:
                     rollback()
                 raise
             return True
+
+    def is_subscribed_chat(self, chat_id: int) -> bool:
+        """Check the chat binding regardless of which channels are active."""
+        return self._chat_id == chat_id
 
     def list_channels(self) -> list[Channel]:
         """Активные каналы: личный первым, коллеги по имени."""
@@ -849,31 +853,28 @@ class NotificationService:
 
     # ---- Тихий режим (сквозной, по автору события) -----------------------
 
-    async def mute_user(self, username: str) -> None:
-        self._validate_state_identity(username, "silent user")
+    async def set_user_silent(self, chat_id: int, username: str, *, silent: bool) -> bool | None:
+        """Return whether the setting changed, or None if the chat does not own it."""
         async with self._lifecycle_lock:
-            proposed = set(self._silent_users)
-            proposed.add(username)
-            await self._persist_lifecycle_state(
-                self._chat_id,
-                dict(self._channels),
-                proposed,
-                lambda: self._silent_users.add(username),
-            )
+            if not self.is_subscribed_chat(chat_id):
+                return None
+            self._validate_state_identity(username, "silent user")
+            if (username in self._silent_users) == silent:
+                return False
 
-    async def unmute_user(self, username: str) -> None:
-        async with self._lifecycle_lock:
             proposed = set(self._silent_users)
-            proposed.discard(username)
-            await self._persist_lifecycle_state(
-                self._chat_id,
-                dict(self._channels),
-                proposed,
-                lambda: self._silent_users.discard(username),
-            )
+            if silent:
+                proposed.add(username)
+            else:
+                proposed.remove(username)
 
-    def is_user_silent(self, username: str) -> bool:
-        return username in self._silent_users
+            def publish() -> None:
+                self._silent_users = proposed
+
+            await self._persist_lifecycle_state(
+                self._chat_id, self._channels, proposed, publish
+            )
+            return True
 
     def get_silent_users(self) -> set[str]:
         return self._silent_users
@@ -990,11 +991,18 @@ class NotificationService:
                 # Верхнюю границу фиксируем до запроса, нижнюю повторяем с перекрытием.
                 window_end = utc_now_naive()
                 query_since = channel.last_check - EVENT_REPLAY_OVERLAP
-                events = await self._jira.get_events_since(
-                    query_since,
-                    channel.jira_target,
-                    until=window_end,
-                )
+                try:
+                    events = await self._jira.get_events_since(
+                        query_since,
+                        channel.jira_target,
+                        until=window_end,
+                    )
+                except Exception as error:
+                    log_jira_failure(
+                        logger, error, "Channel poll failed stage=jira_fetch channel=%s cursor=%s",
+                        channel.user, channel.last_check,
+                    )
+                    return False
 
                 # Канал могли удалить, пока Jira-запрос выполнялся в отдельном потоке.
                 if (
@@ -1049,7 +1057,7 @@ class NotificationService:
                 logger.exception("Channel poll failed stage=state_save channel=%s cursor=%s", channel.user, channel.last_check)
                 return False
             except Exception:
-                logger.exception("Channel poll failed stage=fetch_or_delivery channel=%s cursor=%s", channel.user, channel.last_check)
+                logger.exception("Channel poll failed stage=delivery channel=%s cursor=%s", channel.user, channel.last_check)
                 return False
 
     @staticmethod

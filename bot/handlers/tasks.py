@@ -11,14 +11,14 @@ from aiogram.utils.formatting import Bold, Text
 from bot import status
 from bot.intervals import MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, validate_interval
 from bot.render import issue_ref, join_text, split_message
-from bot.services.jira import IncompleteJiraDataError, jira_service, JiraTask
+from bot.services.jira import IncompleteJiraDataError, JiraTask, jira_service, log_jira_failure
 from bot.services.notifications import notification_service, PERSONAL, StateLoadError, StateSaveError
 
 logger = logging.getLogger(__name__)
 
 router = Router()
 
-# Сообщение пользователю при ошибке Jira (детали — только в логах с exc_info)
+# Сообщения пользователю не содержат деталей ответа Jira.
 JIRA_ERROR_MESSAGE = "⚠️ Could not reach Jira. Try again later."
 JIRA_INCOMPLETE_MESSAGE = "⚠️ Jira data could not be processed safely. No partial result was shown."
 STATE_SAVE_ERROR_MESSAGE = "⚠️ Не удалось сохранить изменения. Попробуй ещё раз."
@@ -26,6 +26,7 @@ STATE_LOAD_ERROR_MESSAGE = (
     "⚠️ Сохранённое состояние уведомлений не удалось загрузить. "
     "Нужно исправить или восстановить файл состояния и перезапустить бот."
 )
+SUBSCRIBED_CHAT_ONLY_MESSAGE = "Команда доступна только в чате с включёнными уведомлениями."
 
 # Текст loading-сообщения для большинства команд
 LOADING_TASKS = "Loading tasks..."
@@ -120,12 +121,12 @@ async def _safe_fetch(message: Message, loading_text: str, fetch):
     loading_msg = await message.answer(loading_text)
     try:
         return await fetch()
-    except IncompleteJiraDataError:
-        logger.exception("Jira call returned incomplete data")
+    except IncompleteJiraDataError as error:
+        log_jira_failure(logger, error, "Jira call returned incomplete data")
         await message.answer(JIRA_INCOMPLETE_MESSAGE)
         return _FAILED
-    except Exception:
-        logger.exception("Jira call failed")
+    except Exception as error:
+        log_jira_failure(logger, error, "Jira call failed")
         await message.answer(JIRA_ERROR_MESSAGE)
         return _FAILED
     finally:
@@ -461,6 +462,10 @@ async def cmd_untrack(message: Message, command: CommandObject) -> None:
 @router.message(Command("tracks"))
 async def cmd_tracks(message: Message) -> None:
     """Обработчик /tracks - список активных каналов слежения за коллегами."""
+    if not notification_service.is_subscribed_chat(message.chat.id):
+        await message.answer(SUBSCRIBED_CHAT_ONLY_MESSAGE)
+        return
+
     channels = notification_service.list_channels()
     colleagues = [c for c in channels if not c.is_personal]
     if not colleagues:
@@ -495,8 +500,8 @@ async def _resolve_target_user(message: Message, command: CommandObject) -> str 
         return command.args.strip()
     try:
         user = await jira_service.get_current_user()
-    except Exception:
-        logger.exception("Failed to fetch current Jira user")
+    except Exception as error:
+        log_jira_failure(logger, error, "Failed to fetch current Jira user")
         await message.answer("⚠️ Could not determine your Jira username.")
         return None
     if not user:
@@ -511,21 +516,18 @@ async def _resolve_target_user(message: Message, command: CommandObject) -> str 
     return user
 
 
-@router.message(Command("silent"))
-async def cmd_silent(message: Message, command: CommandObject) -> None:
-    """Обработчик команды /silent - включает/выключает тихий режим для пользователя."""
+async def _set_user_silent(message: Message, command: CommandObject, *, silent: bool) -> None:
+    chat_id = message.chat.id
+    if not notification_service.is_subscribed_chat(chat_id):
+        await message.answer(SUBSCRIBED_CHAT_ONLY_MESSAGE)
+        return
+
     target_user = await _resolve_target_user(message, command)
     if target_user is None:
         return
 
-    if notification_service.is_user_silent(target_user):
-        await _answer_chunked(
-            message, Text("Messages from '", target_user, "' are already silent (Sound OFF).")
-        )
-        return
-
     try:
-        await notification_service.mute_user(target_user)
+        changed = await notification_service.set_user_silent(chat_id, target_user, silent=silent)
     except ValueError:
         await message.answer("⚠️ Укажи корректное имя пользователя Jira.")
         return
@@ -533,32 +535,25 @@ async def cmd_silent(message: Message, command: CommandObject) -> None:
         await message.answer(STATE_LOAD_ERROR_MESSAGE)
         return
     except StateSaveError:
-        logger.exception("Failed to persist silent")
+        logger.exception("Failed to persist notification sound setting")
         await message.answer(STATE_SAVE_ERROR_MESSAGE)
         return
-    await _answer_chunked(message, Text("🔕 Sound OFF for messages from '", target_user, "'."))
+
+    if changed is None:
+        await message.answer(SUBSCRIBED_CHAT_ONLY_MESSAGE)
+    elif changed:
+        sound = "🔕 Sound OFF" if silent else "🔔 Sound ON"
+        await _answer_chunked(message, Text(sound, " for messages from '", target_user, "'."))
+    else:
+        sound = "silent (Sound OFF)" if silent else "audible (Sound ON)"
+        await _answer_chunked(message, Text("Messages from '", target_user, "' are already ", sound, "."))
+
+
+@router.message(Command("silent"))
+async def cmd_silent(message: Message, command: CommandObject) -> None:
+    await _set_user_silent(message, command, silent=True)
 
 
 @router.message(Command("unsilent"))
 async def cmd_unsilent(message: Message, command: CommandObject) -> None:
-    """Обработчик команды /unsilent - включает звук для пользователя."""
-    target_user = await _resolve_target_user(message, command)
-    if target_user is None:
-        return
-
-    if not notification_service.is_user_silent(target_user):
-        await _answer_chunked(
-            message, Text("Messages from '", target_user, "' are already audible (Sound ON).")
-        )
-        return
-
-    try:
-        await notification_service.unmute_user(target_user)
-    except StateLoadError:
-        await message.answer(STATE_LOAD_ERROR_MESSAGE)
-        return
-    except StateSaveError:
-        logger.exception("Failed to persist unsilent")
-        await message.answer(STATE_SAVE_ERROR_MESSAGE)
-        return
-    await _answer_chunked(message, Text("🔔 Sound ON for messages from '", target_user, "'."))
+    await _set_user_silent(message, command, silent=False)

@@ -176,9 +176,24 @@ async def test_telegram_rate_limit_gives_up_after_bounded_retries(svc, fake_jira
     assert "c1" not in _me(svc).processed_events["X-1"]
 
 
+async def test_jira_poll_http_failure_does_not_log_raw_response(
+    svc, fake_jira, jira_http_failure, caplog
+):
+    cursor = _me(svc).last_check
+    fake_jira.get_events_since.side_effect = jira_http_failure
+
+    await svc.check_now()
+
+    assert _me(svc).last_check == cursor
+    svc._bot.send_message.assert_not_awaited()
+    assert "stage=jira_fetch" in caplog.text
+    assert "error_type=JIRAError http_status=503" in caplog.text
+    assert "fixture-private" not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_silent_user_disables_notification_sound(svc, fake_jira):
-    svc._silent_users = {"bob"}
+    assert await svc.set_user_silent(555, "bob", silent=True) is True
     fake_jira.get_events_since.return_value = [_evt("X-1", "c1")]
 
     await svc.check_now()

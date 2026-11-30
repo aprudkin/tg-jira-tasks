@@ -327,17 +327,17 @@ async def test_mute_and_unmute_write_failures_leave_no_hidden_mutation(
 
     monkeypatch.setattr(svc, "_write_state", fail_write)
     with pytest.raises(nots.StateSaveError):
-        await svc.mute_user("alice")
-    assert not svc.is_user_silent("alice")
+        await svc.set_user_silent(100, "alice", silent=True)
+    assert "alice" not in svc.get_silent_users()
     assert state_path.read_text() == previous_json
 
     monkeypatch.undo()
-    await svc.mute_user("alice")
+    assert await svc.set_user_silent(100, "alice", silent=True) is True
     muted_json = state_path.read_text()
     monkeypatch.setattr(svc, "_write_state", fail_write)
     with pytest.raises(nots.StateSaveError):
-        await svc.unmute_user("alice")
-    assert svc.is_user_silent("alice")
+        await svc.set_user_silent(100, "alice", silent=False)
+    assert "alice" in svc.get_silent_users()
     assert state_path.read_text() == muted_json
 
 

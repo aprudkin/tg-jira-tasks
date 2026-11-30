@@ -10,6 +10,8 @@ os.environ.setdefault("ALLOWED_CHAT_IDS", "-100123")
 from unittest.mock import AsyncMock
 
 import pytest
+from jira.exceptions import JIRAError
+from requests import Response
 
 
 @pytest.fixture
@@ -31,3 +33,16 @@ def fake_jira():
     jira.get_events_since = AsyncMock(return_value=[])
     jira.has_visible_assigned_tasks = AsyncMock(return_value=False)
     return jira
+
+
+@pytest.fixture
+def jira_http_failure():
+    response = Response()
+    response.status_code = 503
+    response.headers["Set-Cookie"] = "session=fixture-private-cookie"
+    response._content = b"fixture-private-response-body"
+    return JIRAError(
+        status_code=response.status_code,
+        url="https://jira.example.invalid/fixture-private-url",
+        response=response,
+    )

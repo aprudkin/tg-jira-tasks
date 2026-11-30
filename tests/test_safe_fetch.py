@@ -56,14 +56,13 @@ async def test_safe_fetch_reports_incomplete_result_explicitly():
 
 
 @pytest.mark.asyncio
-async def test_safe_fetch_does_not_leak_exception_to_user():
-    """Сообщение пользователю — generic, без raw exception."""
+async def test_safe_fetch_does_not_log_or_send_raw_jira_http_error(jira_http_failure, caplog):
     msg, _ = _message_mock()
-    fetch = AsyncMock(side_effect=RuntimeError("super-secret-token=xyz"))
+    fetch = AsyncMock(side_effect=jira_http_failure)
 
     await _safe_fetch(msg, "Loading...", fetch)
 
-    all_responses = [c.args[0] for c in msg.answer.await_args_list]
-    for response in all_responses:
-        assert "super-secret-token" not in response
-        assert "xyz" not in response
+    msg.answer.assert_awaited_with(JIRA_ERROR_MESSAGE)
+    assert "Jira call failed error_type=JIRAError http_status=503" in caplog.text
+    assert "fixture-private" not in caplog.text
+    assert "Traceback" not in caplog.text

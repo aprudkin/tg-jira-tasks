@@ -72,12 +72,16 @@ async def test_track_colleague_success(svc, fake_jira):
 
 
 @pytest.mark.asyncio
-async def test_track_colleague_probe_failure_adds_no_channel(svc, fake_jira):
-    fake_jira.has_visible_assigned_tasks.side_effect = RuntimeError("no perms")
+async def test_track_colleague_probe_failure_adds_no_channel(
+    svc, fake_jira, jira_http_failure, caplog
+):
+    fake_jira.has_visible_assigned_tasks.side_effect = jira_http_failure
     outcome = await svc.track_colleague(100, "jdoe")
     assert outcome.status == "probe_failed"
     assert svc.get_channel("jdoe") is None
     assert svc._chat_id is None
+    assert "Jira track probe failed error_type=JIRAError http_status=503" in caplog.text
+    assert "fixture-private" not in caplog.text
 
 
 @pytest.mark.asyncio

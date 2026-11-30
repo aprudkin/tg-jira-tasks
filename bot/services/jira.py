@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from jira import JIRA
+from jira.exceptions import JIRAError
 from jira.resources import Issue, dict2resource
 
 from bot import status
@@ -21,6 +22,19 @@ JQL_CLOCK_SKEW_OVERLAP_MINUTES = 2
 
 class IncompleteJiraDataError(RuntimeError):
     """Jira не позволила получить полный результат в безопасных пределах."""
+
+
+def log_jira_failure(
+    log: logging.Logger, error: Exception, message: str, *args: object
+) -> None:
+    """Jira exceptions may embed HTTP URLs, headers and bodies."""
+    status_code = error.status_code if isinstance(error, JIRAError) else None
+    log.error(
+        message + " error_type=%s http_status=%s",
+        *args,
+        type(error).__name__,
+        status_code if type(status_code) is int else None,
+    )
 
 
 def utc_now_naive() -> datetime:

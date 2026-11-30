@@ -33,7 +33,7 @@ Configuration and service instances are module-level singletons. Jira connection
 2. `main()` refuses to contact Telegram when persisted notification state failed validation.
 3. aiogram applies `AuthMiddleware` before every command handler.
 4. A handler validates arguments, awaits `JiraService` or `NotificationService`, and returns entity-safe Telegram content.
-5. Jira errors are logged server-side; users receive generic connectivity or incomplete-data messages rather than exception text.
+5. Jira failures are logged with the operation, exception type and numeric HTTP status when available. Jira SDK log records and raw exception strings and tracebacks are not emitted by the bot; users receive generic connectivity or incomplete-data messages.
 6. `NotificationService.start()` reauthorizes the persisted subscribed chat and starts one task per active channel. Shutdown cancels and awaits those tasks.
 
 A positive subscribed chat ID is treated as a private user ID; it must remain allowed by `ALLOWED_USERS` unless open private access is explicit. A negative group ID must remain in `ALLOWED_CHAT_IDS`. If restored delivery is no longer allowed, state is retained but no channel fetch or delivery starts until configuration is fixed and the process restarts.
@@ -84,6 +84,9 @@ The service owns exactly one **subscribed chat**. Every active **sync channel** 
 - muted authors are cross-channel delivery settings, not channel membership.
 
 Creating or updating a channel preserves its unread cursor and deduplication history. Removing the personal channel does not affect colleague channels. Removing the last channel clears the subscribed-chat binding. A Jira visibility probe for `/track` runs before binding a new chat and outside the lifecycle lock; after it returns, chat ownership is checked again. An empty successful probe may create the channel, while a failed probe may not.
+
+Only the subscribed chat can list channels or change muted authors. The service
+rechecks the chat binding under the lifecycle lock before saving a sound setting.
 
 Per-channel deduplication is intentional. If the personal and a colleague channel both match an issue, the same event can produce two messages with different attribution; global first-wins deduplication would make channel behavior timing-dependent.
 

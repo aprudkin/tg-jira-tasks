@@ -14,6 +14,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
+# The SDK can log HTTP payloads and URLs. Use the bot's sanitized diagnostics instead.
+logging.getLogger("jira").propagate = False
 logger = logging.getLogger(__name__)
 
 # Команды для регистрации в меню Telegram

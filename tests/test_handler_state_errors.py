@@ -15,8 +15,8 @@ from bot.services.notifications import StateLoadError, StateSaveError
         ("unsync", "unsubscribe", None),
         ("track", "track_colleague", "alice"),
         ("untrack", "remove_channel", "alice"),
-        ("silent", "mute_user", "alice"),
-        ("unsilent", "unmute_user", "alice"),
+        ("silent", "set_user_silent", "alice"),
+        ("unsilent", "set_user_silent", "alice"),
     ],
 )
 @pytest.mark.parametrize(
@@ -31,7 +31,7 @@ async def test_state_save_error_is_reported(
 ):
     service = MagicMock()
     service.is_subscribed.return_value = True
-    service.is_user_silent.return_value = command == "unsilent"
+    service.is_subscribed_chat.return_value = True
     service.check_now = AsyncMock()
     mutation = AsyncMock(side_effect=error_type("private disk details"))
     setattr(service, method, mutation)
