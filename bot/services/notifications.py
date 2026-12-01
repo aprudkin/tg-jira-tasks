@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -122,6 +123,14 @@ class StateLoadError(StateSaveError):
     """Сохранённое состояние не прошло полную проверку при загрузке."""
 
 
+def _fsync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class NotificationService:
     """Сервис отправки уведомлений о событиях Jira по независимым каналам."""
 
@@ -153,6 +162,8 @@ class NotificationService:
         self._tasks: dict[str, asyncio.Task] = {}
         # Сериализует конкурентные сохранения от разных каналов (общий tmp-файл)
         self._save_lock = asyncio.Lock()
+        # If mkdir succeeds but a sync fails, the next write must also sync the new parents.
+        self._state_directory_ancestor: Path | None = None
         # После сбоя записи не отправляем новые события до успешного durable snapshot.
         self._save_failed = False
         # Невалидный файл нельзя молча заменить пустым состоянием поздней командой.
@@ -427,16 +438,34 @@ class NotificationService:
         return json.dumps(data, sort_keys=True)
 
     def _write_state(self, payload: str) -> None:
-        """Атомарно пишет уже сериализованную строку (может выполняться в to_thread)."""
+        """Atomically replace the snapshot and sync the file and directory before success."""
         if self._state_load_error is not None:
             raise self._state_load_error
         state_file = self._state_path()
-        state_file.parent.mkdir(parents=True, exist_ok=True)
-        # Пишем во временный файл и атомарно подменяем — иначе падение бота посреди
-        # write_text оставит обрезанный JSON, а _load_state молча сбросит подписку.
+        directory = state_file.parent
+        if not directory.is_dir():
+            if self._state_directory_ancestor is None:
+                self._state_directory_ancestor = next(
+                    (parent for parent in directory.parents if parent.is_dir()), None
+                )
+            directory.mkdir(parents=True, exist_ok=True)
+
         tmp = state_file.with_suffix(state_file.suffix + ".tmp")
-        tmp.write_text(payload)
-        tmp.replace(state_file)
+        try:
+            with tmp.open("w", encoding="utf-8") as file:
+                file.write(payload)
+                file.flush()
+                os.fsync(file.fileno())
+            tmp.replace(state_file)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
+
+        _fsync_directory(directory)
+        while self._state_directory_ancestor is not None and directory != self._state_directory_ancestor:
+            directory = directory.parent
+            _fsync_directory(directory)
+        self._state_directory_ancestor = None
         logger.info("Subscription state saved")
 
     def _save_state_sync(self) -> None:
@@ -467,8 +496,11 @@ class NotificationService:
         except StateLoadError:
             raise
         except Exception as error:
+            self._save_failed = True
             logger.exception("Error saving state")
             raise StateSaveError("Не удалось записать состояние") from error
+        self._save_failed = False
+        self._migration_pending = False
         if on_success is not None:
             on_success()
         if cancelled:
@@ -986,8 +1018,6 @@ class NotificationService:
                 if self._save_failed or self._migration_pending:
                     # Общий JSON-файл — единая граница: сначала подтверждаем старый snapshot.
                     await self._save_state()
-                    self._save_failed = False
-                    self._migration_pending = False
                 # Верхнюю границу фиксируем до запроса, нижнюю повторяем с перекрытием.
                 window_end = utc_now_naive()
                 query_since = channel.last_check - EVENT_REPLAY_OVERLAP
@@ -1010,6 +1040,9 @@ class NotificationService:
                     or not channel.active
                 ):
                     return True
+
+                if self._save_failed:
+                    return False
 
                 new_events = []
                 for event in events:

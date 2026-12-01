@@ -14,7 +14,7 @@ The overlap covers events produced during a Jira request or slow Telegram delive
 
 A poll records an event ID only after every Telegram message chunk for that event succeeds. It persists delivered IDs and, only when every event in the poll succeeds, advances the cursor to `H`. Empty successful polls also persist `H`. On any delivery, Jira, or state-write failure, the cursor remains `C`; successfully delivered IDs may be persisted, so a retry need not repeat them. A write failure fences subsequent polling until the latest in-memory snapshot is written successfully.
 
-The state write uses atomic replacement. A process crash after Telegram accepts a message but before the state write can cause a duplicate on replay. The guarantee is therefore at-least-once delivery, not exactly-once delivery; there is no durable outbox.
+The state write syncs a temporary file before atomic replacement and syncs the directory afterwards. A process can crash after Telegram accepts a message but before its confirmation reached disk, so replay can duplicate it. The guarantee is therefore at-least-once delivery, not exactly-once delivery; there is no durable outbox.
 
 Cloud JQL uses a relative candidate lookback: the elapsed time from the lower
 bound to query construction, rounded up to a whole minute, plus two minutes.

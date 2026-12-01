@@ -73,6 +73,7 @@ the remaining history budget before following a continuation and keeps only the
 events to deliver after a complete fetch.
 
 For notification candidates, the personal channel JQL covers assignee, reporter and watcher scopes for `currentUser()`. A colleague channel is deliberately assignee-only. Exact event timestamps, not the JQL candidate boundary, determine inclusion. Extracted event kinds are issue creation, comments on currently non-closed issues, status changes and assignments to the channel's tracked user.
+Assignment events compare Jira's canonical assignee ID (`accountId` in Cloud, user `key` in Data Center), not the alias supplied in `/track`.
 
 ## Notification model
 
@@ -114,7 +115,9 @@ The current JSON snapshot contains schema version 2, subscribed chat, channel se
 
 Loading builds and validates temporary structures before publishing any state. Invalid JSON, unsupported schema, invalid chat/channel data or out-of-range intervals leaves the source file untouched, blocks startup, and blocks later writes. Supported flat and cursor-less legacy forms migrate to channels with one fresh UTC baseline, preventing an unbounded historical replay. A future cursor is clamped to startup time and persisted.
 
-Writes create a sibling temporary file and atomically replace the state file. Lifecycle mutations are serialized and **persist-first**: their candidate snapshot reaches disk before chat/channel/mute settings are visible in memory or a task starts. Channel removal marks the channel inactive, cancels its task, drains an in-flight poll, persists the candidate and then publishes removal; a failed write restores the channel. Cancellation cannot abandon a `to_thread` disk write: the service waits for it and publishes the successful snapshot before propagating cancellation.
+Writes flush and sync a sibling temporary file, atomically replace the state file, and sync its directory (and any newly created path entries) before reporting success. Lifecycle mutations are serialized and **persist-first**: their candidate snapshot reaches disk before chat/channel/mute settings are visible in memory or a task starts. Channel removal marks the channel inactive, cancels its task, drains an in-flight poll, persists the candidate and then publishes removal; a failed write restores the channel. Cancellation cannot abandon a `to_thread` disk write: the service waits for it and publishes the successful snapshot before propagating cancellation.
+
+If directory sync fails after replacement, the new file may already be visible but its durability is unknown. The service does not publish the change in memory and fences later polls until a durable snapshot is written.
 
 Lock order is lifecycle lock → optional channel polling lock → save lock. Polls use only polling lock → save lock. Code holding the polling or save lock never acquires the lifecycle lock, preventing lifecycle/poll deadlocks.
 

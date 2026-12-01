@@ -534,19 +534,26 @@ class JiraService:
             raise ValueError("Event window end must not precede its cursor")
 
         events: list[JiraEvent] = []
-
         if target is None:
-            # Личный канал: задачи, где я assignee, reporter или watcher
-            assign_target = self.client.current_user()
             scope = "(assignee = currentUser() OR reporter = currentUser() OR watcher = currentUser())"
         else:
-            # Канал коллеги: только назначенные на него (ADR-0001) — это и «его тикеты»
-            # по смыслу, и обход прав Manage Watchers (watcher по чужому юзеру не спрашиваем).
-            assign_target = target
-            target_literal = _jql_identity_literal(target)
-            scope = f"assignee = {target_literal}"
+            # Канал коллеги: только задачи, назначенные на него (ADR-0001).
+            scope = f"assignee = {_jql_identity_literal(target)}"
 
-        if getattr(self.client, "_is_cloud", False) is True:
+        client = self.client
+        is_cloud = getattr(client, "_is_cloud", False) is True
+        assignee_field = "accountId" if is_cloud else "key"
+        personal_assignee_id = None
+
+        if target is None:
+            try:
+                personal_assignee_id = client.current_user(assignee_field)
+            except KeyError:
+                raise IncompleteJiraDataError("Jira current user is missing its canonical ID") from None
+            if not isinstance(personal_assignee_id, str) or not personal_assignee_id.strip():
+                raise IncompleteJiraDataError("Jira current user is missing its canonical ID")
+
+        if is_cloud:
             cutoff = f'"{self._relative_jql_lookback(since, utc_now_naive())}"'
         else:
             # Unquoted JQL dates are epoch milliseconds. Unlike "-Nm", this
@@ -564,6 +571,12 @@ class JiraService:
 
         for issue in issues:
             issue_url = f"{settings.jira_url}/browse/{issue.key}"
+            assignee_id = personal_assignee_id
+            if target is not None:
+                # The assignee-only search resolved the JQL alias for this issue.
+                assignee_id = getattr(getattr(issue.fields, "assignee", None), assignee_field, None)
+                if not isinstance(assignee_id, str) or not assignee_id.strip():
+                    raise IncompleteJiraDataError("Jira assignee is missing its canonical ID")
 
             # Проверяем, была ли задача создана после since (новая задача)
             created_dt = self._parse_jira_datetime(getattr(issue.fields, "created", None))
@@ -644,8 +657,8 @@ class JiraService:
                             timestamp=history_created,
                             to_status=item.toString,
                         ))
-                    elif item.field == "assignee" and item.to == assign_target:
-                        # item.to содержит username/accountId, item.toString - displayName
+                    elif item.field == "assignee" and getattr(item, "to", None) == assignee_id:
+                        # Changelog uses the account ID in Cloud and the user key in DC.
                         assigned_details = (
                             "Назначено на вас" if target is None
                             else f"Назначено на {item.toString}"

@@ -3,6 +3,8 @@
 Jira-источник и Bot.send_message инъектируются как фейки — вся логика дедупликации
 (на канал), очистки при close и обновления last_check проверяется без сети.
 """
+import os
+import stat
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
@@ -310,6 +312,38 @@ async def test_state_write_failure_does_not_confirm_cursor(svc, fake_jira, monke
 
     assert _me(svc).last_check == initial
     assert "c1" in _me(svc).processed_events["X-1"]
+
+
+async def test_directory_fsync_failure_keeps_cursor_and_fences_polling(
+    svc, fake_jira, state_path, monkeypatch
+):
+    previous = _me(svc).last_check
+    window_end = previous + timedelta(minutes=1)
+    monkeypatch.setattr(nots, "utc_now_naive", lambda: window_end)
+    await svc._save_state()
+    real_fsync = os.fsync
+    directory_sync_fails = True
+
+    def fsync(fd):
+        if directory_sync_fails and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("directory fsync failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    await svc.check_now()
+
+    assert _me(svc).last_check == previous
+    assert fake_jira.get_events_since.await_count == 1
+    await svc.check_now()
+    assert _me(svc).last_check == previous
+    assert fake_jira.get_events_since.await_count == 1
+
+    directory_sync_fails = False
+    await svc.check_now()
+    assert _me(svc).last_check == window_end
+    assert fake_jira.get_events_since.await_count == 2
+    restored = nots.NotificationService(jira=fake_jira, state_file=state_path)
+    assert _me(restored).last_check == window_end
 
 
 @pytest.mark.asyncio

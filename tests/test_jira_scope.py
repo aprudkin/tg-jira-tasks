@@ -4,12 +4,14 @@
 Проверяем контракт по полям, а не точную строку JQL:
 - личный канал (target=None) → assignee + reporter + watcher по currentUser();
 - канал коллеги (target="jdoe") → assignee-only, без reporter/watcher;
-- событие assigned срабатывает только когда item.to == target.
+- назначение сверяется с каноническим идентификатором пользователя Jira.
 """
 from datetime import datetime
 from unittest.mock import MagicMock
 
-from bot.services.jira import jira_service
+import pytest
+
+from bot.services.jira import IncompleteJiraDataError, jira_service
 
 SINCE = datetime(2026, 1, 1, 12, 0, 0)
 # Дата в формате Jira, ПОЗЖЕ since — чтобы changelog-запись прошла фильтр
@@ -18,7 +20,7 @@ AFTER = "2026-01-02T10:00:00.000+0000"
 BEFORE = "2026-01-01T09:00:00.000+0000"
 
 
-def _issue(key="ABC-1", assignee_to=None):
+def _issue(*, assignee=None, assignee_to=None):
     """Фейковый issue с одной changelog-записью смены assignee (если задано)."""
     histories = []
     if assignee_to is not None:
@@ -30,30 +32,34 @@ def _issue(key="ABC-1", assignee_to=None):
         })
     return {
         "id": "1",
-        "key": key,
+        "key": "ABC-1",
         "fields": {
             "summary": "sum",
             "status": {"name": "In Progress"},
             "created": BEFORE,
             "reporter": {"name": "rep", "displayName": "Rep", "accountId": "rep"},
-            "assignee": {"displayName": "Asg"},
+            "assignee": assignee,
             "comment": {"comments": [], "startAt": 0, "total": 0},
         },
         "changelog": {"histories": histories, "startAt": 0, "total": len(histories)},
     }
 
 
-def _mock_client(monkeypatch, issues):
+def _mock_client(monkeypatch, issues, *, cloud=False):
     client = MagicMock()
-    client._is_cloud = False
+    client._is_cloud = cloud
     client._options = {}
     client._session = None
     captured = {}
-    def fake_search(jql, *, startAt, **_):
+    def fake_search(jql, *, startAt=0, **_):
         captured["jql"] = jql
+        if cloud:
+            return {"issues": issues, "isLast": True}
         return {"issues": issues, "startAt": startAt, "total": len(issues)}
     client.search_issues.side_effect = fake_search
-    client.current_user.return_value = "me"
+    client.enhanced_search_issues.side_effect = fake_search
+    me = {None: "acct-me" if cloud else "me", "accountId": "acct-me", "key": "JIRAUSER10100"}
+    client.current_user.side_effect = lambda field=None: me[field]
     monkeypatch.setattr(jira_service, "_client", client)
     return captured
 
@@ -67,17 +73,56 @@ async def test_personal_scope_covers_assignee_reporter_watcher(monkeypatch):
     assert "watcher = currentUser()" in jql
 
 
-async def test_colleague_scope_is_assignee_only(monkeypatch):
-    captured = _mock_client(monkeypatch, [_issue(assignee_to="jdoe")])
-    events = await jira_service.get_events_since(SINCE, target="jdoe")
+@pytest.mark.parametrize(
+    "cloud, target, assignee, canonical_id",
+    [
+        (True, "jdoe@example.test", {"accountId": "acct-jdoe"}, "acct-jdoe"),
+        (False, "jdoe", {"name": "jdoe", "key": "JIRAUSER10101"}, "JIRAUSER10101"),
+    ],
+)
+async def test_colleague_scope_and_assigned_event_use_the_correct_identity(
+    monkeypatch, cloud, target, assignee, canonical_id
+):
+    captured = _mock_client(
+        monkeypatch, [_issue(assignee=assignee, assignee_to=canonical_id)], cloud=cloud
+    )
+    events = await jira_service.get_events_since(SINCE, target=target)
     jql = captured["jql"]
-    assert 'assignee = "jdoe"' in jql
+    assert f'assignee = "{target}"' in jql
     assert "reporter" not in jql
     assert "watcher" not in jql
     assert any(e.event_type == "assigned" for e in events)
 
 
-async def test_colleague_assigned_event_only_for_target(monkeypatch):
-    _mock_client(monkeypatch, [_issue(assignee_to="someone-else")])
+@pytest.mark.parametrize("destination", ["someone-else", "jdoe", None])
+async def test_colleague_assigned_event_only_for_canonical_target(monkeypatch, destination):
+    issue = _issue(assignee={"name": "jdoe", "key": "JIRAUSER10101"}, assignee_to="someone-else")
+    item = issue["changelog"]["histories"][0]["items"][0]
+    if destination is None:
+        del item["to"]
+    else:
+        item["to"] = destination
+    _mock_client(monkeypatch, [issue])
     events = await jira_service.get_events_since(SINCE, target="jdoe")
     assert not any(e.event_type == "assigned" for e in events)
+
+
+@pytest.mark.parametrize(
+    "cloud, canonical_id", [(False, "JIRAUSER10100"), (True, "acct-me")]
+)
+async def test_personal_assignment_matches_current_user_even_if_issue_now_belongs_to_someone_else(
+    monkeypatch, cloud, canonical_id
+):
+    _mock_client(
+        monkeypatch,
+        [_issue(assignee={"key": "someone-else", "accountId": "acct-other"}, assignee_to=canonical_id)],
+        cloud=cloud,
+    )
+    events = await jira_service.get_events_since(SINCE)
+    assert [(event.id, event.event_type) for event in events] == [("assign_h1_assignee", "assigned")]
+
+
+async def test_colleague_missing_canonical_assignee_id_does_not_confirm_partial_history(monkeypatch):
+    _mock_client(monkeypatch, [_issue(assignee={"name": "jdoe"}, assignee_to="JIRAUSER10101")])
+    with pytest.raises(IncompleteJiraDataError, match="canonical ID"):
+        await jira_service.get_events_since(SINCE, target="jdoe")
