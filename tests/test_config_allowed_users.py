@@ -96,3 +96,24 @@ def test_invalid_allowed_users_error_does_not_expose_input_or_secrets():
     assert telegram_secret not in error
     assert jira_secret not in error
     assert "ALLOWED_USERS" in error
+@pytest.mark.parametrize(
+    "field",
+    ["telegram_token", "jira_url"],
+)
+def test_blank_required_runtime_values_are_rejected(field):
+    values = {**BASE_SETTINGS, field: " \t "}
+    with pytest.raises(ValidationError):
+        Settings(**values, allowed_users="123")
+
+
+def test_blank_pat_is_normalized_before_auth_selection():
+    configured = Settings(
+        telegram_token="test-telegram-token",
+        jira_url="http://jira.test",
+        jira_pat=" \t ",
+        jira_email="user@example.test",
+        jira_api_token="api-token",
+        allowed_users="123",
+    )
+
+    assert configured.jira_pat is None

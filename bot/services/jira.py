@@ -551,6 +551,27 @@ class JiraService:
         minutes = math.ceil(age_seconds / 60) + JQL_CLOCK_SKEW_OVERLAP_MINUTES
         return f"-{minutes}m"
 
+    @staticmethod
+    def _event_author(author: object, *, cloud: bool) -> tuple[str, str]:
+        """Return a canonical author ID and display name, or fail closed."""
+        if author is None:
+            raise IncompleteJiraDataError("Jira event is missing its author")
+
+        fields = ("accountId", "name", "key") if cloud else ("name", "key", "accountId")
+        author_id: str | None = None
+        for field_name in fields:
+            value = getattr(author, field_name, None)
+            if isinstance(value, str) and value.strip():
+                author_id = value
+                break
+        if author_id is None:
+            raise IncompleteJiraDataError("Jira event author is missing its identity")
+
+        display = getattr(author, "displayName", None)
+        if not isinstance(display, str) or not display.strip():
+            display = author_id
+        return author_id, display
+
     def _get_events_since_sync(
         self,
         since: datetime,
@@ -610,7 +631,6 @@ class JiraService:
             stop=stop,
         )
         history_remaining = self.HISTORY_LIMIT_PER_POLL
-        creator_id_field = "accountId" if is_cloud else "name"
 
         for issue in issues:
             _abort_if_stopped(stop)
@@ -626,8 +646,9 @@ class JiraService:
             created_dt = self._parse_jira_datetime(getattr(issue.fields, "created", None))
             if since < created_dt <= until:
                 creator = getattr(issue.fields, "creator", None)
-                creator_id = getattr(creator, creator_id_field, "") or ""
-                creator_display = getattr(creator, "displayName", None) or creator_id
+                creator_id, creator_display = self._event_author(
+                    creator, cloud=is_cloud
+                )
 
                 # Получаем assignee
                 assignee_display = getattr(issue.fields.assignee, "displayName", None) if issue.fields.assignee else None
@@ -658,8 +679,9 @@ class JiraService:
                         del comment
                         continue
 
-                    author_name = getattr(comment.author, "name", "") or getattr(comment.author, "accountId", "")
-                    author_display = getattr(comment.author, "displayName", author_name)
+                    author_id, author_display = self._event_author(
+                        getattr(comment, "author", None), cloud=is_cloud
+                    )
 
                     # Обрезаем длинные комментарии
                     body = comment.body[:200] + "..." if len(comment.body) > 200 else comment.body
@@ -672,7 +694,7 @@ class JiraService:
                         issue_url=issue_url,
                         event_type="comment",
                         author=author_display,
-                        author_id=author_name,
+                        author_id=author_id,
                         details=body,
                         timestamp=comment_created,
                     ))
@@ -688,8 +710,9 @@ class JiraService:
                     del history
                     continue
 
-                author_name = getattr(history.author, "name", "") or getattr(history.author, "accountId", "")
-                author_display = getattr(history.author, "displayName", author_name)
+                author_id, author_display = self._event_author(
+                    getattr(history, "author", None), cloud=is_cloud
+                )
 
                 for item in history.items:
                     if item.field == "status":
@@ -701,7 +724,7 @@ class JiraService:
                             issue_url=issue_url,
                             event_type="status_change",
                             author=author_display,
-                            author_id=author_name,
+                            author_id=author_id,
                             details=f"{item.fromString} → {item.toString}",
                             timestamp=history_created,
                             to_status=item.toString,
@@ -720,7 +743,7 @@ class JiraService:
                             issue_url=issue_url,
                             event_type="assigned",
                             author=author_display,
-                            author_id=author_name,
+                            author_id=author_id,
                             details=assigned_details,
                             timestamp=history_created,
                         ))

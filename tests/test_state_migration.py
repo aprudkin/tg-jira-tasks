@@ -98,6 +98,24 @@ def test_old_list_processed_ids_dropped(state_path):
     assert me.processed_events == {}
 
 
+def test_legacy_colleague_without_marker_gets_one_during_migration(state_path):
+    state_path.write_text(json.dumps({
+        "chat_id": 100,
+        "channels": {
+            "alice": {
+                "interval_minutes": 15,
+                "processed_events": {},
+            }
+        },
+        "silent_users": [],
+    }))
+
+    service = nots.NotificationService(state_file=state_path)
+
+    assert service.state_load_error is None
+    assert service.get_channel("alice").emoji in nots.MARKER_PALETTE
+    assert json.loads(state_path.read_text())["channels"]["alice"]["emoji"] is not None
+
 def test_no_state_file_starts_empty(state_path):
     # Файла нет — сервис стартует без каналов и подписки
     svc = nots.NotificationService(state_file=state_path)

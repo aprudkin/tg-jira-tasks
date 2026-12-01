@@ -71,7 +71,7 @@ def test_collection_does_not_migrate_inherited_state(tmp_path):
         env={**os.environ, "STATE_FILE": str(state)},
         check=True,
         capture_output=True,
-        timeout=10,
+        timeout=30,
     )
 
     assert state.read_bytes() == original

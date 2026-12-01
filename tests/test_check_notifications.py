@@ -279,14 +279,14 @@ async def test_delivery_failure_keeps_cursor_and_event_unconfirmed(svc, fake_jir
 
 
 @pytest.mark.asyncio
-async def test_partial_delivery_persists_only_successes_and_retries_failure(
+async def test_partial_delivery_stops_after_first_failed_event(
     svc, fake_jira, monkeypatch
 ):
     initial = _me(svc).last_check
     events = [_evt("X-1", "ok"), _evt("X-1", "bad"), _evt("X-1", "also-ok")]
     fake_jira.get_events_since.return_value = events
     svc._bot.send_message = AsyncMock(
-        side_effect=[None, *[OSError("timeout")] * nots.SEND_MAX_ATTEMPTS, None]
+        side_effect=[None, *[OSError("timeout")] * nots.SEND_MAX_ATTEMPTS]
     )
     real_sleep = nots.asyncio.sleep
 
@@ -297,10 +297,12 @@ async def test_partial_delivery_persists_only_successes_and_retries_failure(
     await svc.check_now()
 
     assert _me(svc).last_check == initial
-    assert _me(svc).processed_events["id:101"] == {"ok", "also-ok"}
+    assert _me(svc).processed_events["id:101"] == {"ok"}
+    assert svc._bot.send_message.await_count == 1 + nots.SEND_MAX_ATTEMPTS
+
     svc._bot.send_message = AsyncMock()
     await svc.check_now()
-    assert svc._bot.send_message.await_count == 1
+    assert svc._bot.send_message.await_count == 2
     assert _me(svc).processed_events["id:101"] == {"ok", "bad", "also-ok"}
 
 

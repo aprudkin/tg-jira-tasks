@@ -43,6 +43,8 @@ ERROR_RETRY_INITIAL_SECONDS = 15
 ERROR_RETRY_MAX_SECONDS = 300
 
 STATE_SCHEMA_VERSION = 2
+MAX_COLLEAGUE_CHANNELS = 32
+MAX_CONCURRENT_POLLS = 2
 
 # Сентинел-ключ личного канала (currentUser). Не может совпасть с Jira-username.
 PERSONAL = "__me__"
@@ -117,7 +119,7 @@ class EnableOutcome:
 class TrackOutcome:
     """Итог track_colleague — хендлер по нему рендерит ответ."""
 
-    status: str  # "tracked" | "chat_busy" | "probe_failed"
+    status: str  # "tracked" | "chat_busy" | "probe_failed" | "limit_reached"
     channel: Channel | None = None
     has_visible_assigned_tasks: bool = False
 
@@ -128,6 +130,9 @@ class StateSaveError(RuntimeError):
 
 class StateLoadError(StateSaveError):
     """Сохранённое состояние не прошло полную проверку при загрузке."""
+
+class ChannelLimitError(RuntimeError):
+    """The subscribed chat reached the bounded colleague-channel limit."""
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -143,6 +148,9 @@ class NotificationService:
 
     # Интервал проверки по умолчанию в минутах
     DEFAULT_INTERVAL_MINUTES = 30
+    MAX_COLLEAGUE_CHANNELS = MAX_COLLEAGUE_CHANNELS
+    MAX_CONCURRENT_POLLS = MAX_CONCURRENT_POLLS
+
 
     def __init__(
         self,
@@ -167,6 +175,8 @@ class NotificationService:
         self._stopping: bool = False
         # Фоновые задачи по каналам: {user: Task}
         self._tasks: dict[str, asyncio.Task] = {}
+        # Bound concurrent Jira work across all independent channel loops.
+        self._poll_semaphore = asyncio.Semaphore(self.MAX_CONCURRENT_POLLS)
         # Сериализует конкурентные сохранения от разных каналов (общий tmp-файл)
         self._save_lock = asyncio.Lock()
         # If mkdir succeeds but a sync fails, the next write must also sync the new parents.
@@ -235,6 +245,7 @@ class NotificationService:
             channels: dict[str, Channel] = {}
             baseline = utc_now_naive()
             migration_needed = False
+            used_markers: set[str] = set()
 
             if "channels" in data:
                 raw_channels = data["channels"]
@@ -253,8 +264,20 @@ class NotificationService:
                         )
                     )
                     emoji = raw_channel.get("emoji")
-                    if emoji is not None and not isinstance(emoji, str):
-                        raise ValueError("channel emoji must be a string or null")
+                    if emoji is not None and (
+                        not isinstance(emoji, str)
+                        or not emoji.strip()
+                        or len(emoji) > 8
+                        or any(unicodedata.category(character) == "Cc" for character in emoji)
+                    ):
+                        raise ValueError("channel emoji must be a non-empty safe string")
+                    if user == PERSONAL and emoji is not None:
+                        raise ValueError("personal channel cannot have an emoji")
+                    if user != PERSONAL and emoji is None:
+                        emoji = self._next_marker(used_markers)
+                        migration_needed = True
+                    if emoji is not None:
+                        used_markers.add(emoji)
 
                     if "cursor_utc" in raw_channel:
                         cursor = self._parse_utc_timestamp(raw_channel["cursor_utc"])
@@ -279,6 +302,8 @@ class NotificationService:
                         processed_event_times=processed_times,
                         last_check=cursor,
                     )
+                if sum(not channel.is_personal for channel in channels.values()) > self.MAX_COLLEAGUE_CHANNELS:
+                    raise ValueError("notification state has too many colleague channels")
             else:
                 if schema_version is not None:
                     raise ValueError("current notification state is missing channels")
@@ -583,10 +608,14 @@ class NotificationService:
         if emoji is not None:
             return emoji
         used = {ch.emoji for ch in self._channels.values() if ch.emoji}
+        return self._next_marker(used)
+    @staticmethod
+    def _next_marker(used: set[str]) -> str:
         for marker in MARKER_PALETTE:
             if marker not in used:
                 return marker
-        return MARKER_PALETTE[0]  # палитра исчерпана — переиспользуем первый
+        return MARKER_PALETTE[0]
+
 
     @staticmethod
     def _channel_with_settings(
@@ -603,6 +632,9 @@ class NotificationService:
             check_lock=channel.check_lock,
             active=channel.active,
         )
+
+    def _colleague_count(self) -> int:
+        return sum(not channel.is_personal for channel in self._channels.values())
 
     async def _upsert_channel_locked(
         self,
@@ -634,6 +666,10 @@ class NotificationService:
                     chat_id, proposed_channels, set(self._silent_users), publish
                 )
             return existing
+        if user != PERSONAL and self._colleague_count() >= self.MAX_COLLEAGUE_CHANNELS:
+            raise ChannelLimitError(
+                f"maximum of {self.MAX_COLLEAGUE_CHANNELS} colleague channels reached"
+            )
 
         channel = Channel(
             user=user,
@@ -676,6 +712,8 @@ class NotificationService:
         async with self._lifecycle_lock:
             if self._chat_id is not None and self._chat_id != chat_id:
                 return TrackOutcome("chat_busy")
+            if user not in self._channels and self._colleague_count() >= self.MAX_COLLEAGUE_CHANNELS:
+                return TrackOutcome("limit_reached")
 
         # Сетевую пробу нельзя держать под lifecycle_lock: управление существующими
         # каналами должно продолжаться. Неудачная проба теперь не оставляет пустую привязку.
@@ -689,6 +727,8 @@ class NotificationService:
             # За время probe последний канал мог удалиться, а другой chat — привязаться.
             if self._chat_id is not None and self._chat_id != chat_id:
                 return TrackOutcome("chat_busy")
+            if user not in self._channels and self._colleague_count() >= self.MAX_COLLEAGUE_CHANNELS:
+                return TrackOutcome("limit_reached")
             channel = await self._upsert_channel_locked(
                 chat_id, user, emoji, interval
             )
@@ -1046,11 +1086,12 @@ class NotificationService:
                 window_end = utc_now_naive()
                 query_since = channel.last_check - EVENT_REPLAY_OVERLAP
                 try:
-                    events = await self._jira.get_events_since(
-                        query_since,
-                        channel.jira_target,
-                        until=window_end,
-                    )
+                    async with self._poll_semaphore:
+                        events = await self._jira.get_events_since(
+                            query_since,
+                            channel.jira_target,
+                            until=window_end,
+                        )
                 except Exception as error:
                     log_jira_failure(
                         logger, error, "Channel poll failed stage=jira_fetch channel=%s cursor=%s",
@@ -1171,6 +1212,9 @@ class NotificationService:
                 await asyncio.sleep(SEND_DELAY_SECONDS)
             if await self._send_one(chat_id, event, marker):
                 delivered.append(event)
+            else:
+                # Keep the first failed event at the head of the replay window.
+                break
         return delivered
 
     async def _send_one(

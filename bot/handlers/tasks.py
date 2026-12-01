@@ -412,6 +412,12 @@ async def cmd_track(message: Message, command: CommandObject) -> None:
     if outcome.status == "chat_busy":
         await message.answer("Бот уже привязан к другому чату.")
         return
+    if outcome.status == "limit_reached":
+        await message.answer(
+            f"Достигнут лимит: не более {notification_service.MAX_COLLEAGUE_CHANNELS} "
+            "каналов коллег."
+        )
+        return
     if outcome.status == "probe_failed":
         await _answer_chunked(
             message, Text("⚠️ Не могу прочитать задачи '", user, "'. Проверь Jira-имя и права бота.")

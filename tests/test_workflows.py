@@ -144,3 +144,15 @@ async def test_track_colleague_chat_busy(svc):
     outcome = await svc.track_colleague(999, "jdoe")
     assert outcome.status == "chat_busy"
     assert svc.get_channel("jdoe") is None
+@pytest.mark.asyncio
+async def test_track_colleague_respects_channel_limit(svc, fake_jira):
+    svc._chat_id = 100
+    svc._channels = {
+        f"user-{index}": nots.Channel(user=f"user-{index}", interval_minutes=15, emoji="🔵")
+        for index in range(svc.MAX_COLLEAGUE_CHANNELS)
+    }
+
+    outcome = await svc.track_colleague(100, "new-user")
+
+    assert outcome.status == "limit_reached"
+    fake_jira.has_visible_assigned_tasks.assert_not_awaited()

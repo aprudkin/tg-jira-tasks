@@ -203,6 +203,42 @@ async def test_created_notification_is_attributed_to_creator(
     assert "От: Creator" in sent["text"]
     assert sent["disable_notification"] is mute_creator
 
+@pytest.mark.asyncio
+async def test_cloud_comment_mute_uses_account_id(state_path, monkeypatch):
+    monkeypatch.setattr(nots, "utc_now_naive", lambda: SINCE + timedelta(days=2))
+    issue = _event_issue(
+        comments=[_comment("c1")],
+        comment_total=1,
+        histories=[],
+        history_total=0,
+    )
+    issue["fields"]["comment"]["comments"][0]["author"]["name"] = "legacy-name"
+    client = MagicMock()
+    client._is_cloud = True
+    client.current_user.return_value = "acct-me"
+    client.search_issues.return_value = _dc_page([issue])
+    client.enhanced_search_issues.return_value = _cloud_page([issue])
+    service, _ = _poll_service(client, state_path)
+    service._silent_users.add("author")
+    await service.check_now()
+
+    assert service._bot.send_message.await_args.kwargs["disable_notification"] is True
+
+
+def test_missing_event_author_fails_closed():
+    issue = _event_issue(
+        comments=[_comment("c1")],
+        comment_total=1,
+        histories=[],
+        history_total=0,
+    )
+    del issue["fields"]["comment"]["comments"][0]["author"]
+    client = MagicMock()
+    client._is_cloud = True
+    client.current_user.return_value = "acct-me"
+    client.enhanced_search_issues.return_value = _cloud_page([issue])
+    with pytest.raises(IncompleteJiraDataError, match="author"):
+        _service(client)._get_events_since_sync(SINCE, until=SINCE + timedelta(days=2))
 
 @pytest.mark.parametrize("failure", ["network", "overlap", "changed-total", "cloud-missing-token"])
 async def test_incomplete_search_does_not_deliver_or_advance_cursor(state_path, monkeypatch, failure):
