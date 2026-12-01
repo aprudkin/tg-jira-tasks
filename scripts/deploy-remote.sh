@@ -9,8 +9,8 @@ wait_timeout=${DEPLOY_WAIT_TIMEOUT:-90}
 new_image=''
 old_image=''
 backup_dir=''
-changed=0
-compose_published=0
+switch_started=0
+compose_switch_started=0
 snapshot_ready=0
 builder=''
 release=''
@@ -48,7 +48,7 @@ restore_state() {
 rollback() {
   trap - ERR
   set +e
-  echo 'Deployment failed after the bot was stopped; attempting rollback' >&2
+  echo 'Deployment failed during the bot switch; attempting rollback' >&2
   if ! docker rm -f "$container" >/dev/null 2>&1; then
     local remaining
     if ! remaining=$(bot_container_ids) \
@@ -58,7 +58,7 @@ rollback() {
     fi
   fi
 
-  if ((compose_published)); then
+  if ((compose_switch_started)); then
     if ! cp -p -- "$backup_dir/$COMPOSE_FILE" "$release/.compose-rollback" \
       || ! mv -fT -- "$release/.compose-rollback" "$COMPOSE_FILE"; then
       echo 'Could not restore the previous Compose configuration; refusing to restart the bot' >&2
@@ -98,7 +98,8 @@ rollback() {
 }
 
 on_error() {
-  if ((changed)); then
+  trap '' HUP TERM
+  if ((switch_started)); then
     rollback
   fi
   exit 1
@@ -143,11 +144,12 @@ main() {
   mkdir -p "$backup_dir"
   chmod 700 "$remote/backups" "$backup_dir"
   cp -p -- "$COMPOSE_FILE" "$backup_dir/$COMPOSE_FILE"
-  trap on_error ERR
+  trap on_error ERR HUP TERM
 
   # Stop exactly the bot service before taking the rollback snapshot. Other services are untouched.
+  # Arm rollback before Docker can stop the bot, even if its client is interrupted.
+  switch_started=1
   docker compose stop bot
-  changed=1
 
   docker run --rm --network none --user 0 \
     -v "$volume:/data:ro" -v "$backup_dir:/backup" \
@@ -178,8 +180,9 @@ main() {
       rm -f "$probe"
     '
 
+  # A signal may arrive after the rename has taken effect but before mv returns.
+  compose_switch_started=1
   mv -fT -- "$release/$COMPOSE_FILE" "$COMPOSE_FILE"
-  compose_published=1
   BOT_IMAGE="$new_image" docker compose up -d --no-deps --no-build --force-recreate bot
   python3 "$release/scripts/wait_for_startup.py" "$container" --timeout "$wait_timeout"
 
@@ -189,7 +192,7 @@ main() {
   [[ "$runtime_user" == '10001:10001' ]] \
     || { echo 'Non-root runtime check failed' >&2; false; }
 
-  trap - ERR
+  trap - ERR HUP TERM
   printf 'Deployment succeeded: committed image is polling as one container; rollback state is %s\n' "$backup_dir"
 }
 

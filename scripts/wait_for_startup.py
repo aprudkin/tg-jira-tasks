@@ -9,9 +9,10 @@ import time
 from collections.abc import Callable
 
 POLLING_MARKER = "Run polling for bot"
+INSPECT_FORMAT = "{{.Id}} {{.State.StartedAt}} {{.State.Status}} {{.RestartCount}}"
 
 
-def _docker(*args: str) -> str:
+def _docker(*args: str, timeout: float) -> str:
     # Docker returns container stdout/stderr as separate client streams. Python
     # logging and aiogram normally write the polling marker to stderr.
     stderr = subprocess.STDOUT if args and args[0] == "logs" else subprocess.DEVNULL
@@ -21,6 +22,7 @@ def _docker(*args: str) -> str:
         stdout=subprocess.PIPE,
         stderr=stderr,
         text=True,
+        timeout=timeout,
     )
     return result.stdout
 
@@ -34,28 +36,41 @@ def wait_for_startup(
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
-    started_at = docker("inspect", "--format", "{{.State.StartedAt}}", container).strip()
-    initial_restarts = int(
-        docker("inspect", "--format", "{{.RestartCount}}", container).strip()
-    )
-    if initial_restarts != 0:
-        return False
     deadline = monotonic() + timeout
 
-    while monotonic() < deadline:
-        status = docker("inspect", "--format", "{{.State.Status}}", container).strip()
-        restarts = int(
-            docker("inspect", "--format", "{{.RestartCount}}", container).strip()
-        )
-        if status != "running" or restarts != initial_restarts:
+    def run(*args: str) -> str:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return docker(*args, timeout=remaining)
+
+    def inspect() -> tuple[str, str, str, int]:
+        container_id, started_at, status, restarts = run(
+            "inspect", "--format", INSPECT_FORMAT, container
+        ).split()
+        return container_id, started_at, status, int(restarts)
+
+    try:
+        initial = inspect()
+        container_id, started_at, status, restarts = initial
+        if status != "running" or restarts != 0:
             return False
 
-        logs = docker("logs", "--since", started_at, container)
-        if POLLING_MARKER in logs:
-            return True
-        sleep(interval)
+        while True:
+            logs = run("logs", "--since", started_at, container_id)
+            if POLLING_MARKER in logs:
+                # The name may now resolve to another container, or this one may
+                # have restarted or exited while Docker was returning the logs.
+                return inspect() == initial and monotonic() < deadline
 
-    return False
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return False
+            sleep(min(interval, remaining))
+            if inspect() != initial:
+                return False
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def main() -> int:

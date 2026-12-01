@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-remote=/srv/tg-jira-bot
+remote=${DEPLOY_REMOTE:-/srv/tg-jira-bot}
 export COMPOSE_FILE=docker-compose.nc.yml
 container=tg-jira-bot
 volume=tg_jira_bot_data
@@ -23,8 +23,12 @@ test -f "$remote/docker-compose.nc.yml" \
 (cd "$remote" && docker compose config --quiet >/dev/null 2>&1) \
   || fail 'existing Compose configuration is invalid'
 
-mapfile -t service_containers < <(cd "$remote" && docker compose ps -aq bot)
-((${#service_containers[@]} <= 1)) || fail 'more than one bot service container exists'
+service_containers=$(cd "$remote" && docker compose ps -aq bot) \
+  || fail 'could not query bot service containers'
+[[ "$service_containers" != *$'\n'* ]] || fail 'more than one bot service container exists'
+
+docker volume inspect "$volume" >/dev/null 2>&1 \
+  || fail 'expected bot state volume is unavailable'
 
 if docker inspect "$container" >/dev/null 2>&1; then
   mounts=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Name}}{{end}}{{end}}' "$container")

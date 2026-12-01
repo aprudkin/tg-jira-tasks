@@ -167,7 +167,7 @@ def test_configuration_diagnostic_does_not_echo_sensitive_values():
         PYTHONPATH=str(ROOT),
     )
     result = subprocess.run(
-        [str(ROOT / ".venv/bin/python"), "-m", "bot.config_check"],
+        [sys.executable, "-m", "bot.config_check"],
         cwd=ROOT,
         env=env,
         text=True,
@@ -251,7 +251,7 @@ def test_state_diagnostic_does_not_echo_persisted_identities(tmp_path):
         PYTHONPATH=str(ROOT),
     )
     result = subprocess.run(
-        [str(ROOT / ".venv/bin/python"), "-m", "bot.state_check"],
+        [sys.executable, "-m", "bot.state_check"],
         cwd=ROOT,
         env=env,
         text=True,
@@ -290,7 +290,7 @@ def test_state_diagnostic_rejects_forbidden_destination_without_echoing_it(tmp_p
     )
 
     result = subprocess.run(
-        [str(ROOT / ".venv/bin/python"), "-m", "bot.state_check"],
+        [sys.executable, "-m", "bot.state_check"],
         cwd=ROOT,
         env=env,
         text=True,
@@ -304,45 +304,112 @@ def test_state_diagnostic_rejects_forbidden_destination_without_echoing_it(tmp_p
     assert "forbidden by the access policy" in output
 
 
+STARTED_AT = "2026-09-17T10:00:00Z"
+INSPECT_BOT = (
+    "inspect",
+    "--format",
+    "{{.Id}} {{.State.StartedAt}} {{.State.Status}} {{.RestartCount}}",
+    "bot",
+)
+LOGS_BOT = ("logs", "--since", STARTED_AT, "fixture-id")
+RUNNING_BOT = f"fixture-id {STARTED_AT} running 0"
+
+
 def test_startup_wait_accepts_initial_polling_delay():
     clock = Clock()
-    log_calls = 0
+    calls = []
 
-    def docker(*args):
-        nonlocal log_calls
-        if args[0] == "inspect" and args[2] == "{{.State.StartedAt}}":
-            return "2026-09-17T10:00:00Z\n"
-        if args[0] == "inspect" and args[2] == "{{.RestartCount}}":
-            return "0\n"
-        if args[0] == "inspect" and args[2] == "{{.State.Status}}":
-            return "running\n"
-        if args[0] == "logs":
-            log_calls += 1
-            return "" if log_calls < 3 else "Run polling for bot @fixture\n"
+    def docker(*args, timeout):
+        calls.append((args, timeout))
+        clock.sleep(0.5)
+        if args == INSPECT_BOT:
+            return RUNNING_BOT
+        if args == LOGS_BOT:
+            return "Run polling for bot @fixture\n" if len(calls) == 6 else ""
         raise AssertionError(args)
 
     assert startup.wait_for_startup(
         "bot", 10, 2, docker=docker, monotonic=clock.monotonic, sleep=clock.sleep
     )
-    assert log_calls == 3
+    assert calls == [
+        (INSPECT_BOT, 10),
+        (LOGS_BOT, 9.5),
+        (INSPECT_BOT, 7),
+        (LOGS_BOT, 6.5),
+        (INSPECT_BOT, 4),
+        (LOGS_BOT, 3.5),
+        (INSPECT_BOT, 3),
+    ]
 
 
 def test_startup_wait_rejects_restart_before_observation():
     clock = Clock()
 
-    def docker(*args):
-        if args[0] == "inspect" and args[2] == "{{.State.StartedAt}}":
-            return "2026-09-17T10:00:00Z\n"
-        if args[0] == "inspect" and args[2] == "{{.RestartCount}}":
-            return "1\n"
-        raise AssertionError(args)
+    def docker(*args, timeout):
+        assert args == INSPECT_BOT
+        return f"fixture-id {STARTED_AT} running 1"
 
     assert not startup.wait_for_startup(
         "bot", 10, 2, docker=docker, monotonic=clock.monotonic, sleep=clock.sleep
     )
 
 
-def test_wait_cli_detects_polling_marker_written_to_container_stderr(tmp_path):
+@pytest.mark.parametrize(
+    "changed_snapshot",
+    [
+        f"replacement-id {STARTED_AT} running 0",
+        "fixture-id 2026-09-17T10:00:01Z running 0",
+        f"fixture-id {STARTED_AT} running 1",
+        f"fixture-id {STARTED_AT} exited 0",
+    ],
+)
+def test_startup_wait_rejects_marker_if_container_changed_during_logs(changed_snapshot):
+    clock = Clock()
+    responses = iter(
+        [
+            (INSPECT_BOT, RUNNING_BOT),
+            (LOGS_BOT, "Run polling for bot @stale-fixture\n"),
+            (INSPECT_BOT, changed_snapshot),
+        ]
+    )
+
+    def docker(*args, timeout):
+        command, response = next(responses)
+        assert args == command
+        return response
+
+    assert not startup.wait_for_startup(
+        "bot", 10, docker=docker, monotonic=clock.monotonic, sleep=clock.sleep
+    )
+    assert next(responses, None) is None
+
+
+def test_startup_wait_caps_sleep_at_deadline():
+    clock = Clock()
+
+    def docker(*args, timeout):
+        assert timeout == 1
+        if args == INSPECT_BOT:
+            return RUNNING_BOT
+        assert args == LOGS_BOT
+        return ""
+
+    assert not startup.wait_for_startup(
+        "bot", 1, docker=docker, monotonic=clock.monotonic, sleep=clock.sleep
+    )
+    assert clock.now == 1
+
+
+@pytest.mark.parametrize(
+    ("hang_stage", "expected_calls"),
+    [
+        ("ready", ["inspect", "logs", "verify"]),
+        ("inspect", ["inspect"]),
+        ("logs", ["inspect", "logs"]),
+        ("verify", ["inspect", "logs", "verify"]),
+    ],
+)
+def test_wait_cli_reads_stderr_and_bounds_every_docker_call(tmp_path, hang_stage, expected_calls):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     docker = fake_bin / "docker"
@@ -350,25 +417,33 @@ def test_wait_cli_detects_polling_marker_written_to_container_stderr(tmp_path):
         """#!/usr/bin/env bash
 set -eu
 case "$*" in
-  *State.StartedAt*) echo '2026-09-17T10:00:00Z' ;;
-  *RestartCount*) echo 0 ;;
-  *State.Status*) echo running ;;
-  logs*) echo 'Run polling for bot @stderr-fixture' >&2 ;;
+  'inspect --format '*)
+    if [[ -e "$FAKE_LOG" ]]; then step=verify; else step=inspect; fi
+    output='fixture-id 2026-09-17T10:00:00Z running 0'
+    ;;
+  'logs --since 2026-09-17T10:00:00Z fixture-id')
+    step=logs
+    output='Run polling for bot @stderr-fixture'
+    ;;
   *) exit 2 ;;
 esac
+echo "$step" >> "$FAKE_LOG"
+if [[ "$step" == "$HANG_STAGE" ]]; then exec sleep 5; fi
+if [[ "$step" == logs ]]; then echo "$output" >&2; else echo "$output"; fi
 """
     )
     docker.chmod(0o755)
     env = os.environ.copy()
-    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    log = tmp_path / "commands.log"
+    env.update(PATH=f"{fake_bin}:{env['PATH']}", HANG_STAGE=hang_stage, FAKE_LOG=str(log))
 
     result = subprocess.run(
         [
-            str(ROOT / ".venv/bin/python"),
+            sys.executable,
             str(ROOT / "scripts/wait_for_startup.py"),
             "fixture-bot",
             "--timeout",
-            "1",
+            "1" if hang_stage == "ready" else "0.25",
             "--interval",
             "0.01",
         ],
@@ -376,10 +451,17 @@ esac
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=2,
     )
 
-    assert result.returncode == 0
-    assert "current start reached polling" in result.stdout
+    assert log.read_text().splitlines() == expected_calls
+    if hang_stage == "ready":
+        assert result.returncode == 0
+        assert "current start reached polling" in result.stdout
+    else:
+        assert result.returncode == 1
+        assert "startup failed or timed out before polling" in result.stdout
+    assert "stderr-fixture" not in result.stdout + result.stderr
 
 
 PREVIOUS_COMPOSE = "previous compose"
@@ -418,12 +500,13 @@ case "$*" in
     test "$SCENARIO" != backup-failure
     ;;
   *'bot.state_snapshot restore'*)
-    if [[ "$SCENARIO" == concurrent ]]; then
+    if [[ "$SCENARIO" == concurrent || "$SCENARIO" == term-during-readiness ]]; then
       if flock -n "$DEPLOY_REMOTE/.deploy.lock" true; then
         echo ROLLBACK_WITHOUT_LOCK >> "$FAKE_LOG"
       fi
     fi
     echo STATE_RESTORE >> "$FAKE_LOG"
+    if [[ "$SCENARIO" == term-during-readiness ]]; then kill -HUP "$PPID"; fi
     test "$SCENARIO" != restore-failure
     ;;
   'compose --project-directory '*)
@@ -440,7 +523,10 @@ case "$*" in
     echo "COMPOSE_UP image=${BOT_IMAGE:-unset} config=$config" >> "$FAKE_LOG"
     [[ "$config" != 'command: missing-program' ]]
     ;;
-  'compose stop'*) echo "COMPOSE_STOP config=$(cat "$COMPOSE_FILE")" >> "$FAKE_LOG" ;;
+  'compose stop'*)
+    echo "COMPOSE_STOP config=$(cat "$COMPOSE_FILE")" >> "$FAKE_LOG"
+    if [[ "$SCENARIO" == term-after-stop ]]; then kill -TERM "$PPID"; fi
+    ;;
   'rm -f'*)
     if [[ "$SCENARIO" == invalid-command ]]; then
       [[ $(cat "$COMPOSE_FILE") == 'command: missing-program' ]]
@@ -453,7 +539,7 @@ case "$*" in
       echo previous-container
     else
       case "$SCENARIO" in
-        remove-running) echo running-candidate ;;
+        remove-running*) echo running-candidate ;;
         remove-unknown) exit 1 ;;
         remove-absent) : ;;
         *) exit 2 ;;
@@ -475,6 +561,21 @@ esac
     )
     docker.chmod(0o755)
 
+    mv = fake_bin / "mv"
+    mv.write_text(
+        """#!/usr/bin/env bash
+set -eu
+if [[ "$3" == */"$COMPOSE_FILE" && "$4" == "$COMPOSE_FILE" ]]; then
+  case "$SCENARIO" in
+    hup-before-publish) kill -HUP "$PPID"; exit 1 ;;
+    hup-after-publish) "$REAL_MV" "$@"; kill -HUP "$PPID"; exit 0 ;;
+  esac
+fi
+exec "$REAL_MV" "$@"
+"""
+    )
+    mv.chmod(0o755)
+
     python = fake_bin / "python3"
     python.write_text(
         """#!/usr/bin/env bash
@@ -492,6 +593,7 @@ if [[ "$count" == 1 ]]; then
       fi
       exit 1
       ;;
+    term-during-readiness|remove-running-signal) kill -TERM "$PPID" ;;
     startup-failure|restore-failure|remove-*) exit 1 ;;
   esac
 fi
@@ -502,6 +604,7 @@ fi
     env = os.environ.copy()
     env.update(
         PATH=f"{fake_bin}:{env['PATH']}",
+        REAL_MV=shutil.which("mv"),
         DEPLOY_REMOTE=str(remote),
         DEPLOY_WAIT_TIMEOUT="1",
         FAKE_LOG=str(log),
@@ -517,6 +620,7 @@ fi
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=3,
     )
     commands = log.read_text().splitlines() if log.exists() else []
     return result, commands
@@ -584,6 +688,37 @@ def test_remote_backup_failure_restarts_old_image_without_restore(tmp_path):
     assert "leaving the untouched state in place" in result.stderr
 
 
+def test_signal_after_stop_restarts_previous_image_without_restoring_partial_snapshot(tmp_path):
+    result, commands = _run_remote_deploy_fixture(tmp_path, "term-after-stop")
+
+    assert result.returncode != 0
+    assert commands[-4:] == [
+        f"COMPOSE_STOP config={PREVIOUS_COMPOSE}", "CONTAINER_REMOVE", PREVIOUS_START, "WAIT"
+    ]
+    assert not any(command.startswith("STATE_") for command in commands)
+    assert "leaving the untouched state in place" in result.stderr
+
+
+@pytest.mark.parametrize("scenario", ["hup-before-publish", "hup-after-publish"])
+def test_signal_during_compose_rename_restores_previous_configuration(tmp_path, scenario):
+    result, commands = _run_remote_deploy_fixture(tmp_path, scenario)
+
+    assert result.returncode != 0
+    assert commands[-5:] == [
+        "STATE_BACKUP", "CONTAINER_REMOVE", "STATE_RESTORE", PREVIOUS_START, "WAIT"
+    ]
+    assert (tmp_path / "remote" / "docker-compose.nc.yml").read_text() == PREVIOUS_COMPOSE + "\n"
+
+
+def test_second_signal_does_not_interrupt_rollback_or_release_lock(tmp_path):
+    result, commands = _run_remote_deploy_fixture(tmp_path, "term-during-readiness")
+
+    assert result.returncode != 0
+    assert "ROLLBACK_WITHOUT_LOCK" not in commands
+    assert commands[-5:] == ["WAIT", "CONTAINER_REMOVE", "STATE_RESTORE", PREVIOUS_START, "WAIT"]
+    assert (tmp_path / "remote" / "docker-compose.nc.yml").read_text() == PREVIOUS_COMPOSE + "\n"
+
+
 def test_remote_restore_failure_keeps_previous_image_stopped(tmp_path):
     result, commands = _run_remote_deploy_fixture(tmp_path, "restore-failure")
 
@@ -593,7 +728,7 @@ def test_remote_restore_failure_keeps_previous_image_stopped(tmp_path):
     assert "refusing to start the previous image" in result.stderr
 
 
-@pytest.mark.parametrize("scenario", ["remove-running", "remove-unknown"])
+@pytest.mark.parametrize("scenario", ["remove-running", "remove-running-signal", "remove-unknown"])
 def test_rollback_does_not_touch_state_without_proof_candidate_is_gone(tmp_path, scenario):
     result, commands = _run_remote_deploy_fixture(tmp_path, scenario)
 
@@ -628,23 +763,83 @@ def test_concurrent_deploy_cannot_build_or_switch_during_readiness_and_rollback(
     assert (remote / "docker-compose.nc.yml").read_text() == PREVIOUS_COMPOSE + "\n"
 
 
-def test_startup_wait_rejects_exit_without_historical_log_match():
+def test_startup_wait_does_not_read_logs_for_an_exited_container():
     clock = Clock()
 
-    def docker(*args):
-        if args[0] == "inspect" and args[2] == "{{.State.StartedAt}}":
-            return "2026-09-17T10:00:00Z\n"
-        if args[0] == "inspect" and args[2] == "{{.RestartCount}}":
-            return "0\n"
-        if args[0] == "inspect" and args[2] == "{{.State.Status}}":
-            return "exited\n"
-        if args[0] == "logs":
-            return "Run polling for bot from a previous start\n"
-        raise AssertionError(args)
+    def docker(*args, timeout):
+        assert args == INSPECT_BOT
+        return f"fixture-id {STARTED_AT} exited 0"
 
     assert not startup.wait_for_startup(
         "bot", 10, 2, docker=docker, monotonic=clock.monotonic, sleep=clock.sleep
     )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "error"),
+    [
+        ("compose-ps-failure", "could not query bot service containers"),
+        ("multiple", "more than one bot service container exists"),
+        ("missing-volume", "expected bot state volume is unavailable"),
+        ("wrong-mount", "bot state volume mount is not the expected named volume"),
+        ("no-container", None),
+        ("mounted", None),
+    ],
+)
+def test_preflight_checks_compose_and_existing_volume(tmp_path, scenario, error):
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    (remote / "runtime.env").touch()
+    (remote / "docker-compose.nc.yml").touch()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log = tmp_path / "commands.log"
+    docker = fake_bin / "docker"
+    docker.write_text(
+        """#!/usr/bin/env bash
+set -eu
+echo "$*" >> "$FAKE_LOG"
+case "$*" in
+  'compose config --quiet') ;;
+  'compose ps -aq bot')
+    case "$SCENARIO" in
+      compose-ps-failure) exit 1 ;;
+      multiple) printf 'first\\nsecond\\n' ;;
+      wrong-mount|mounted) echo fixture-id ;;
+    esac
+    ;;
+  'volume inspect tg_jira_bot_data') [[ "$SCENARIO" != missing-volume ]] ;;
+  'inspect tg-jira-bot') [[ "$SCENARIO" == wrong-mount || "$SCENARIO" == mounted ]] ;;
+  'inspect --format '*)
+    if [[ "$SCENARIO" == mounted ]]; then echo tg_jira_bot_data; else echo other_volume; fi
+    ;;
+  *) exit 2 ;;
+esac
+"""
+    )
+    docker.chmod(0o755)
+    env = os.environ.copy()
+    env.update(PATH=f"{fake_bin}:{env['PATH']}", DEPLOY_REMOTE=str(remote),
+               FAKE_LOG=str(log), SCENARIO=scenario)
+
+    result = subprocess.run(
+        ["bash", ROOT / "scripts/deploy-preflight.sh"],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=2,
+    )
+
+    expected_calls = ["compose config --quiet", "compose ps -aq bot"]
+    if scenario not in {"compose-ps-failure", "multiple"}:
+        expected_calls.append("volume inspect tg_jira_bot_data")
+    assert log.read_text().splitlines()[:len(expected_calls)] == expected_calls
+    if error is None:
+        assert result.returncode == 0
+        assert "Preflight passed" in result.stdout
+    else:
+        assert result.returncode == 1
+        assert error in result.stderr
 
 
 def test_production_defaults_use_new_host_sudo_and_existing_state():
