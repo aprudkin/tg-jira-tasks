@@ -85,6 +85,7 @@ The service owns exactly one **subscribed chat**. Every active **sync channel** 
 - muted authors are cross-channel delivery settings, not channel membership.
 
 Creating or updating a channel preserves its unread cursor and deduplication history. Removing the personal channel does not affect colleague channels. Removing the last channel clears the subscribed-chat binding. A Jira visibility probe for `/track` runs before binding a new chat and outside the lifecycle lock; after it returns, chat ownership is checked again. An empty successful probe may create the channel, while a failed probe may not.
+An interval change wakes a regular wait only after durable publication. The loop recomputes its deadline from the end of the last background poll. The first-check delay and error backoff are unaffected.
 
 Only the subscribed chat can list channels or change muted authors. The service
 rechecks the chat binding under the lifecycle lock before saving a sound setting.
@@ -116,6 +117,7 @@ The current JSON snapshot contains schema version 2, subscribed chat, channel se
 Loading builds and validates temporary structures before publishing any state. Invalid JSON, unsupported schema, invalid chat/channel data or out-of-range intervals leaves the source file untouched, blocks startup, and blocks later writes. Supported flat and cursor-less legacy forms migrate to channels with one fresh UTC baseline, preventing an unbounded historical replay. A future cursor is clamped to startup time and persisted.
 
 Writes flush and sync a sibling temporary file, atomically replace the state file, and sync its directory (and any newly created path entries) before reporting success. Lifecycle mutations are serialized and **persist-first**: their candidate snapshot reaches disk before chat/channel/mute settings are visible in memory or a task starts. Channel removal marks the channel inactive, cancels its task, drains an in-flight poll, persists the candidate and then publishes removal; a failed write restores the channel. Cancellation cannot abandon a `to_thread` disk write: the service waits for it and publishes the successful snapshot before propagating cancellation.
+Cancelling a background Jira poll waits for the in-flight worker; it stops requesting further pages once cancellation reaches a request boundary.
 
 If directory sync fails after replacement, the new file may already be visible but its durability is unknown. The service does not publish the change in memory and fences later polls until a durable snapshot is written.
 

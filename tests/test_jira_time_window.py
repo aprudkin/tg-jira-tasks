@@ -16,7 +16,7 @@ def _issue(comments, *, key="ABC-1", issue_id="1"):
             "summary": "Summary",
             "status": {"name": "In Progress"},
             "created": "2026-01-01T11:00:00.000+0000",
-            "reporter": {"name": "rep", "displayName": "Reporter", "accountId": "rep"},
+            "creator": {"name": "creator", "displayName": "Creator", "accountId": "acct-creator"},
             "assignee": {"displayName": "Assignee"},
             "comment": {"comments": comments, "total": len(comments), "startAt": 0},
         },

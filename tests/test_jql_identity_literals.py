@@ -37,11 +37,11 @@ def test_jql_identity_literal_rejects_control_characters_without_echoing_input(c
 
 def test_visibility_probe_uses_escaped_identity_literal():
     service, client = _service_with_client()
-    client.search_issues.return_value = {"issues": []}
+    client._get_json.return_value = {"issues": [], "startAt": 0, "total": 0}
 
     service._has_visible_assigned_tasks_sync('user"name\\account')
 
-    assert client.search_issues.call_args.args[0] == 'assignee = "user\\"name\\\\account"'
+    assert client._get_json.call_args.kwargs["params"]["jql"] == 'assignee = "user\\"name\\\\account"'
 
 
 def test_colleague_event_query_uses_escaped_identity_literal(monkeypatch):

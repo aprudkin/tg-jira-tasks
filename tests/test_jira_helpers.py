@@ -33,7 +33,7 @@ def test_utc_now_naive_independent_of_local_tz(monkeypatch):
 def test_status_change_to_status_carried_explicitly():
     """to_status должен быть только у status_change событий и нести toString из Jira."""
     ev = JiraEvent(
-        issue_key="X-1", issue_summary="s", issue_url="u",
+        issue_id="101", issue_key="X-1", issue_summary="s", issue_url="u",
         event_type="status_change", author="a", author_id="ai",
         details="Resolved → Reopened", id="sid",
         to_status="Reopened",
@@ -46,6 +46,7 @@ def test_status_change_to_status_carried_explicitly():
 def test_jira_event_default_timestamp_is_utc_naive():
     """JiraEvent.timestamp по умолчанию — naive UTC."""
     ev = JiraEvent(
+        issue_id="101",
         issue_key="X-1",
         issue_summary="s",
         issue_url="u",

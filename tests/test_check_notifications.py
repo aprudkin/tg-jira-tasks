@@ -3,6 +3,7 @@
 Jira-источник и Bot.send_message инъектируются как фейки — вся логика дедупликации
 (на канал), очистки при close и обновления last_check проверяется без сети.
 """
+import json
 import os
 import stat
 from datetime import datetime, timedelta
@@ -34,6 +35,7 @@ def _me(svc) -> nots.Channel:
 
 def _evt(issue_key: str, event_id: str, event_type: str = "comment", to_status: str | None = None) -> JiraEvent:
     return JiraEvent(
+        issue_id="101",
         issue_key=issue_key,
         issue_summary="s",
         issue_url=f"u/{issue_key}",
@@ -53,18 +55,22 @@ async def test_first_check_sends_all_events(svc, fake_jira):
     await svc.check_now()
 
     assert svc._bot.send_message.await_count == 2
-    assert _me(svc).processed_events["X-1"] == {"c1", "c2"}
+    assert _me(svc).processed_events["id:101"] == {"c1", "c2"}
 
 
 @pytest.mark.asyncio
-async def test_dedup_skips_already_processed(svc, fake_jira):
-    _me(svc).processed_events["X-1"] = {"c1"}
+async def test_dedup_skips_already_processed(svc, fake_jira, monkeypatch):
+    confirmed_at = _me(svc).last_check
+    assert confirmed_at is not None
+    monkeypatch.setattr(nots, "utc_now_naive", lambda: confirmed_at + timedelta(minutes=1))
+    _me(svc).processed_events["id:101"] = {"c1"}
+    _me(svc).processed_event_times["id:101"] = {"c1": confirmed_at}
     fake_jira.get_events_since.return_value = [_evt("X-1", "c1"), _evt("X-1", "c2")]
 
     await svc.check_now()
 
     assert svc._bot.send_message.await_count == 1
-    assert _me(svc).processed_events["X-1"] == {"c1", "c2"}
+    assert _me(svc).processed_events["id:101"] == {"c1", "c2"}
 
 
 @pytest.mark.asyncio
@@ -77,7 +83,7 @@ async def test_close_status_keeps_dedup_history_for_replay_window(svc, fake_jira
     await svc.check_now()
 
     # Close не очищает ID немедленно: они нужны при close/reopen в перекрытии.
-    assert _me(svc).processed_events["X-1"] == {"c1", "s1"}
+    assert _me(svc).processed_events["id:101"] == {"c1", "s1"}
 
 
 @pytest.mark.asyncio
@@ -90,8 +96,7 @@ async def test_reopen_does_not_clear_dedup_history(svc, fake_jira):
 
     await svc.check_now()
 
-    assert "X-1" in _me(svc).processed_events
-    assert {"c1", "s1"}.issubset(_me(svc).processed_events["X-1"])
+    assert _me(svc).processed_events["id:101"] == {"c1", "s1"}
 
 
 @pytest.mark.asyncio
@@ -152,7 +157,7 @@ async def test_telegram_rate_limit_triggers_retry(svc, fake_jira, monkeypatch):
 
     assert call_count == 2  # первый — 429, второй — успех
     assert 7 in sleep_calls
-    assert _me(svc).processed_events["X-1"] == {"c1"}
+    assert _me(svc).processed_events["id:101"] == {"c1"}
 
 
 @pytest.mark.asyncio
@@ -175,7 +180,7 @@ async def test_telegram_rate_limit_gives_up_after_bounded_retries(svc, fake_jira
     await svc.check_now()
 
     assert svc._bot.send_message.await_count == nots.SEND_MAX_ATTEMPTS
-    assert "c1" not in _me(svc).processed_events["X-1"]
+    assert "c1" not in _me(svc).processed_events.get("id:101", ())
 
 
 async def test_jira_poll_http_failure_does_not_log_raw_response(
@@ -225,7 +230,7 @@ async def test_long_notification_chunks_preserve_text_and_options(svc, fake_jira
         assert call.kwargs["parse_mode"] is None
         assert call.kwargs["disable_notification"] is True
         assert len(call.kwargs["text"].encode("utf-16-le")) // 2 <= 4096
-    assert _me(svc).processed_events["X-1"] == {"c1"}
+    assert _me(svc).processed_events["id:101"] == {"c1"}
 
 
 @pytest.mark.asyncio
@@ -270,7 +275,7 @@ async def test_delivery_failure_keeps_cursor_and_event_unconfirmed(svc, fake_jir
     await svc.check_now()
 
     assert _me(svc).last_check == initial
-    assert "c1" not in _me(svc).processed_events["X-1"]
+    assert "c1" not in _me(svc).processed_events.get("id:101", ())
 
 
 @pytest.mark.asyncio
@@ -292,11 +297,11 @@ async def test_partial_delivery_persists_only_successes_and_retries_failure(
     await svc.check_now()
 
     assert _me(svc).last_check == initial
-    assert _me(svc).processed_events["X-1"] == {"ok", "also-ok"}
+    assert _me(svc).processed_events["id:101"] == {"ok", "also-ok"}
     svc._bot.send_message = AsyncMock()
     await svc.check_now()
     assert svc._bot.send_message.await_count == 1
-    assert _me(svc).processed_events["X-1"] == {"ok", "bad", "also-ok"}
+    assert _me(svc).processed_events["id:101"] == {"ok", "bad", "also-ok"}
 
 
 @pytest.mark.asyncio
@@ -311,7 +316,7 @@ async def test_state_write_failure_does_not_confirm_cursor(svc, fake_jira, monke
     await svc.check_now()
 
     assert _me(svc).last_check == initial
-    assert "c1" in _me(svc).processed_events["X-1"]
+    assert "c1" in _me(svc).processed_events["id:101"]
 
 
 async def test_directory_fsync_failure_keeps_cursor_and_fences_polling(
@@ -359,19 +364,76 @@ async def test_replay_dedup_survives_close_and_reopen(svc, fake_jira):
     assert svc._bot.send_message.await_count == sent
 
 
+async def test_moved_issue_keeps_confirmations_across_restart(svc, fake_jira, state_path, monkeypatch):
+    cursor = _me(svc).last_check
+    monkeypatch.setattr(nots, "utc_now_naive", lambda: cursor + timedelta(minutes=1))
+    fake_jira.get_events_since.return_value = [
+        _evt("X-1", "comment_20"), _evt("X-1", "created_101", event_type="created"),
+    ]
+    await svc.check_now()
+    assert svc._bot.send_message.await_count == 2
+
+    restored = nots.NotificationService(jira=fake_jira, state_file=state_path)
+    restored._bot = AsyncMock()
+    fake_jira.get_events_since.return_value = [
+        _evt("Y-2", "comment_20"), _evt("Y-2", "created_101", event_type="created"),
+        _evt("Y-2", "comment_21"),
+    ]
+    await restored.check_now()
+
+    restored._bot.send_message.assert_awaited_once()
+    call = restored._bot.send_message.await_args.kwargs
+    assert "Y-2" in call["text"]
+    assert any(entity.url == "u/Y-2" for entity in call["entities"])
+
+
+async def test_replay_preserves_legacy_creation_and_comment_confirmations(
+    state_path, fake_jira, monkeypatch
+):
+    cursor = datetime(2026, 1, 1, 12)
+    monkeypatch.setattr(nots, "utc_now_naive", lambda: cursor + timedelta(minutes=1))
+    state_path.write_text(json.dumps({
+        "schema_version": 2,
+        "chat_id": 555,
+        "channels": {nots.PERSONAL: {
+            "interval_minutes": 30,
+            "cursor_utc": "2026-01-01T12:00:00Z",
+            "processed_events": {"X-1": {
+                "created_X-1": "2026-01-01T12:00:00Z",
+                "comment_20": "2026-01-01T12:00:00Z",
+            }},
+        }},
+    }))
+    service = nots.NotificationService(jira=fake_jira, state_file=state_path)
+    service._bot = AsyncMock()
+    fake_jira.get_events_since.return_value = [
+        _evt("X-1", "created_101", event_type="created"), _evt("X-1", "comment_20"),
+    ]
+    await service.check_now()
+    service._bot.send_message.assert_not_awaited()
+
+    restored = nots.NotificationService(jira=fake_jira, state_file=state_path)
+    restored._bot = AsyncMock()
+    fake_jira.get_events_since.return_value = [
+        _evt("Y-2", "created_101", event_type="created"), _evt("Y-2", "comment_20"),
+    ]
+    await restored.check_now()
+    restored._bot.send_message.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_dedup_retention_is_bounded_by_replay_window(svc, fake_jira, monkeypatch):
     old = _evt("X-1", "old")
     old.timestamp = _me(svc).last_check - nots.DEDUP_RETENTION - timedelta(seconds=1)
-    _me(svc).processed_events["X-1"] = {"old"}
-    _me(svc).processed_event_times["X-1"] = {"old": old.timestamp}
+    _me(svc).processed_events["id:101"] = {"old"}
+    _me(svc).processed_event_times["id:101"] = {"old": old.timestamp}
     window_end = _me(svc).last_check + timedelta(minutes=1)
     monkeypatch.setattr(nots, "utc_now_naive", lambda: window_end)
     fake_jira.get_events_since.return_value = []
 
     await svc.check_now()
 
-    assert "X-1" not in _me(svc).processed_events
+    assert "id:101" not in _me(svc).processed_events
 
 
 @pytest.mark.asyncio
@@ -389,4 +451,4 @@ async def test_more_than_fifty_event_ids_remain_deduplicated(
     await svc.check_now()
 
     assert svc._bot.send_message.await_count == 51
-    assert len(_me(svc).processed_events["X-1"]) == 51
+    assert len(_me(svc).processed_events["id:101"]) == 51

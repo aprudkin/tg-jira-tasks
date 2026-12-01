@@ -161,6 +161,44 @@ async def test_silent_rechecks_chat_binding_after_jira_lookup(monkeypatch, state
     assert service.get_silent_users() == set()
 
 
+async def test_tracks_lists_personal_channel_when_no_colleague_is_tracked(
+    monkeypatch, state_path, fake_jira
+):
+    service = NotificationService(jira=fake_jira, state_file=state_path)
+    await service.enable_personal(100, 15)
+    monkeypatch.setattr(tasks, "notification_service", service)
+    message = _message()
+
+    await tasks.cmd_tracks(message)
+
+    text = message.answer.await_args.kwargs["text"]
+    assert "(личный) — интервал 15 мин" in text
+    assert "Нет отслеживаемых коллег" in text
+
+
+@pytest.mark.parametrize("cloud, response", [
+    (False, {"issues": [], "startAt": 0, "total": 1}),
+    (True, {"issues": [], "isLast": False, "nextPageToken": "next"}),
+])
+async def test_track_does_not_bind_chat_on_an_unproven_zero(
+    monkeypatch, state_path, cloud, response
+):
+    jira = JiraService()
+    jira._client = MagicMock(_is_cloud=cloud)
+    search = jira._client.enhanced_search_issues if cloud else jira._client._get_json
+    search.return_value = response
+    service = NotificationService(jira=jira, state_file=state_path)
+    monkeypatch.setattr(tasks, "notification_service", service)
+    message = _message()
+
+    await tasks.cmd_track(message, _command("track", "jdoe"))
+
+    search.assert_called_once()
+    assert "Не могу прочитать задачи" in message.answer.await_args.kwargs["text"]
+    assert not service.is_subscribed_chat(100)
+    assert not state_path.exists()
+
+
 @pytest.mark.asyncio
 async def test_tracks_escapes_nothing_and_chunks_many_channels(monkeypatch, state_path, fake_jira):
     message = _message()

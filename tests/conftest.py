@@ -1,5 +1,12 @@
 """Тесты не должны требовать реальные секреты — подкладываем dummy env до импорта bot."""
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+# bot.main imports the notification singleton at collection time. An inherited
+# STATE_FILE (or .env) must never point that import at the operator's state.
+_collection_state = TemporaryDirectory(prefix="tg-jira-pytest-")
+os.environ["STATE_FILE"] = str(Path(_collection_state.name) / "sync_state.json")
 
 os.environ.setdefault("TELEGRAM_TOKEN", "test-token")
 os.environ.setdefault("JIRA_URL", "http://jira.test")

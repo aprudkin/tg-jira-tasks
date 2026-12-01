@@ -63,6 +63,11 @@ def _page_rows(response: object, key: str, context: str) -> list:
     return response[key]
 
 
+def _abort_if_stopped(stop: threading.Event | None) -> None:
+    if stop is not None and stop.is_set():
+        raise asyncio.CancelledError
+
+
 def _offset_pages(
     fetch: Callable[[int], dict],
     *,
@@ -70,11 +75,13 @@ def _offset_pages(
     context: str,
     page_limit: int,
     result_limit: int,
+    stop: threading.Event | None = None,
 ) -> Iterator[list]:
     """Require one consistent total and a contiguous sequence of offsets."""
     start_at = 0
     expected_total = None
     for _ in range(page_limit):
+        _abort_if_stopped(stop)
         response = fetch(start_at)
         rows = _page_rows(response, key, context)
         offset = response.get("startAt")
@@ -128,24 +135,14 @@ class JiraTask:
 
 
 @dataclass
-class JiraComment:
-    """Представление комментария Jira."""
-
-    issue_key: str
-    issue_summary: str
-    author: str
-    body: str
-    created: datetime
-
-
-@dataclass
 class JiraEvent:
     """Событие изменения в Jira."""
 
+    issue_id: str
     issue_key: str
     issue_summary: str
     issue_url: str
-    event_type: str  # "comment", "status_change", "assigned"
+    event_type: str  # "created", "comment", "status_change", "assigned"
     author: str
     author_id: str
     details: str
@@ -224,7 +221,7 @@ class JiraService:
 
     def _get_tasks_created_by_me_sync(self) -> list[JiraTask]:
         jql = (
-            'reporter = currentUser() AND assignee != currentUser() '
+            'creator = currentUser() AND assignee != currentUser() '
             'AND resolution = Unresolved ORDER BY updated DESC'
         )
         return self._search_issues(jql, include_assignee=True)
@@ -268,7 +265,7 @@ class JiraService:
 
     def _get_watching_tasks_sync(self) -> list[JiraTask]:
         jql = (
-            'watcher = currentUser() AND assignee != currentUser() '
+            'watcher = currentUser() AND (assignee != currentUser() OR assignee IS EMPTY) '
             'AND resolution = Unresolved '
             f'AND {_jql_in("status", status.CLOSED_GROUP, negate=True)} '
             'ORDER BY updated DESC'
@@ -296,12 +293,7 @@ class JiraService:
         if getattr(self.client, "_is_cloud", False) is True:
             return self._count_cloud_issues(jql)
 
-        response = self.client.search_issues(
-            jql,
-            maxResults=1,
-            fields=[],
-            json_result=True,
-        )
+        response = self._data_center_search_sample(jql)
         if not isinstance(response, dict) or not isinstance(response.get("issues"), list):
             raise IncompleteJiraDataError("Jira count returned a malformed response")
         total = response.get("total")
@@ -309,13 +301,33 @@ class JiraService:
             raise IncompleteJiraDataError("Jira count returned an invalid total")
         return total
 
+    def _data_center_search_sample(self, jql: str) -> dict:
+        # An empty fields list is omitted from a GET, and search_issues may load /field.
+        return self.client._get_json(
+            "search",
+            params={
+                "jql": jql,
+                "startAt": 0,
+                "maxResults": 1,
+                "fields": "key",
+                "validateQuery": True,
+            },
+        )
+
     def _cloud_issue_pages(
-        self, jql: str, *, fields: list[str], page_limit: int, expand: str | None = None
+        self,
+        jql: str,
+        *,
+        fields: list[str],
+        page_limit: int,
+        expand: str | None = None,
+        stop: threading.Event | None = None,
     ) -> Iterator[list]:
         """Read raw Cloud pages: the SDK's ResultList drops isLast."""
         token: str | None = None
         seen_tokens: set[str] = set()
         for _ in range(page_limit):
+            _abort_if_stopped(stop)
             response = self.client.enhanced_search_issues(
                 jql,
                 nextPageToken=token,
@@ -378,7 +390,8 @@ class JiraService:
     def _has_visible_assigned_tasks_sync(self, user: str) -> bool:
         """Выполняет ограниченную пробу Jira для /track."""
         jql = f"assignee = {_jql_identity_literal(user)}"
-        if getattr(self.client, "_is_cloud", False) is True:
+        is_cloud = getattr(self.client, "_is_cloud", False) is True
+        if is_cloud:
             response = self.client.enhanced_search_issues(
                 jql,
                 maxResults=1,
@@ -386,15 +399,22 @@ class JiraService:
                 json_result=True,
             )
         else:
-            response = self.client.search_issues(
-                jql,
-                maxResults=1,
-                fields=[],
-                json_result=True,
+            response = self._data_center_search_sample(jql)
+        if _page_rows(response, "issues", "Jira visibility probe"):
+            return True
+
+        if is_cloud:
+            proved_empty = response.get("isLast") is True and response.get("nextPageToken") is None
+        else:
+            start_at, total = response.get("startAt"), response.get("total")
+            proved_empty = (
+                type(start_at) is int and start_at == 0
+                and type(total) is int and total == 0
+                and response.get("isLast", True) is True
             )
-        if not isinstance(response, dict) or not isinstance(response.get("issues"), list):
-            raise IncompleteJiraDataError("Jira visibility probe returned a malformed response")
-        return bool(response["issues"])
+        if not proved_empty:
+            raise IncompleteJiraDataError("Jira visibility probe did not confirm an empty result")
+        return False
 
     @staticmethod
     def _stable_jql(jql: str) -> str:
@@ -410,6 +430,7 @@ class JiraService:
         fields: list[str],
         limit: int,
         expand: str | None = None,
+        stop: threading.Event | None = None,
     ) -> Iterator[Issue]:
         """Validate each search page and yield its issues before fetching the next."""
         jql = self._stable_jql(jql)
@@ -417,7 +438,7 @@ class JiraService:
         is_cloud = getattr(client, "_is_cloud", False) is True
         if is_cloud:
             pages = self._cloud_issue_pages(
-                jql, fields=fields, expand=expand, page_limit=self.SEARCH_PAGE_LIMIT
+                jql, fields=fields, expand=expand, page_limit=self.SEARCH_PAGE_LIMIT, stop=stop
             )
         else:
             pages = _offset_pages(
@@ -429,6 +450,7 @@ class JiraService:
                 context="Jira search",
                 page_limit=self.SEARCH_PAGE_LIMIT,
                 result_limit=limit,
+                stop=stop,
             )
 
         seen_ids: set[str] = set()
@@ -502,7 +524,23 @@ class JiraService:
         until: datetime | None = None,
     ) -> list[JiraEvent]:
         """Получает события целевого пользователя из UTC-интервала `(since, until]`."""
-        return await asyncio.to_thread(self._get_events_since_sync, since, target, until=until)
+        stop = threading.Event()
+        worker = asyncio.create_task(
+            asyncio.to_thread(self._get_events_since_sync, since, target, until=until, stop=stop)
+        )
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            stop.set()
+            # Keep the poll alive until its in-flight SDK call returns, even if cancelled again.
+            while not worker.done():
+                try:
+                    await asyncio.wait((worker,))
+                except asyncio.CancelledError:
+                    continue
+            if not worker.cancelled():
+                worker.exception()
+            raise
 
     @staticmethod
     def _relative_jql_lookback(since: datetime, query_now: datetime) -> str:
@@ -519,6 +557,7 @@ class JiraService:
         target: str | None = None,
         *,
         until: datetime | None = None,
+        stop: threading.Event | None = None,
     ) -> list[JiraEvent]:
         """Получает события целевого пользователя из UTC-интервала `(since, until]`.
 
@@ -540,12 +579,14 @@ class JiraService:
             # Канал коллеги: только задачи, назначенные на него (ADR-0001).
             scope = f"assignee = {_jql_identity_literal(target)}"
 
+        _abort_if_stopped(stop)
         client = self.client
         is_cloud = getattr(client, "_is_cloud", False) is True
         assignee_field = "accountId" if is_cloud else "key"
         personal_assignee_id = None
 
         if target is None:
+            _abort_if_stopped(stop)
             try:
                 personal_assignee_id = client.current_user(assignee_field)
             except KeyError:
@@ -563,13 +604,16 @@ class JiraService:
 
         issues = self._iter_issues(
             jql,
-            fields=["key", "summary", "status", "comment", "assignee", "created", "reporter"],
+            fields=["key", "summary", "status", "comment", "assignee", "created", "creator"],
             limit=self.EVENT_ISSUE_LIMIT,
             expand="changelog",
+            stop=stop,
         )
         history_remaining = self.HISTORY_LIMIT_PER_POLL
+        creator_id_field = "accountId" if is_cloud else "name"
 
         for issue in issues:
+            _abort_if_stopped(stop)
             issue_url = f"{settings.jira_url}/browse/{issue.key}"
             assignee_id = personal_assignee_id
             if target is not None:
@@ -581,22 +625,23 @@ class JiraService:
             # Проверяем, была ли задача создана после since (новая задача)
             created_dt = self._parse_jira_datetime(getattr(issue.fields, "created", None))
             if since < created_dt <= until:
-                # Получаем автора (reporter)
-                reporter_name = getattr(issue.fields.reporter, "name", "") or getattr(issue.fields.reporter, "accountId", "")
-                reporter_display = getattr(issue.fields.reporter, "displayName", reporter_name)
+                creator = getattr(issue.fields, "creator", None)
+                creator_id = getattr(creator, creator_id_field, "") or ""
+                creator_display = getattr(creator, "displayName", None) or creator_id
 
                 # Получаем assignee
                 assignee_display = getattr(issue.fields.assignee, "displayName", None) if issue.fields.assignee else None
                 details = f"Назначено: {assignee_display}" if assignee_display else "Без исполнителя"
 
                 events.append(JiraEvent(
-                    id=f"created_{issue.key}",
+                    id=f"created_{issue.id}",
+                    issue_id=issue.id,
                     issue_key=issue.key,
                     issue_summary=issue.fields.summary,
                     issue_url=issue_url,
                     event_type="created",
-                    author=reporter_display,
-                    author_id=reporter_name,
+                    author=creator_display,
+                    author_id=creator_id,
                     details=details,
                     timestamp=created_dt,
                 ))
@@ -605,7 +650,8 @@ class JiraService:
             is_closed = issue.fields.status.name in status.CLOSED_GROUP
             if not is_closed:
                 limit = min(history_remaining, self.HISTORY_LIMIT_PER_ISSUE)
-                for comment in self._iter_comments(issue, limit):
+                for comment in self._iter_comments(issue, limit, stop):
+                    _abort_if_stopped(stop)
                     history_remaining -= 1
                     comment_created = self._parse_jira_datetime(getattr(comment, "created", None))
                     if not since < comment_created <= until:
@@ -620,6 +666,7 @@ class JiraService:
 
                     events.append(JiraEvent(
                         id=f"comment_{comment.id}",
+                        issue_id=issue.id,
                         issue_key=issue.key,
                         issue_summary=issue.fields.summary,
                         issue_url=issue_url,
@@ -633,7 +680,8 @@ class JiraService:
 
             # Проверяем changelog на изменения статуса и назначения
             limit = min(history_remaining, self.HISTORY_LIMIT_PER_ISSUE)
-            for history in self._iter_changelog(issue, limit):
+            for history in self._iter_changelog(issue, limit, stop):
+                _abort_if_stopped(stop)
                 history_remaining -= 1
                 history_created = self._parse_jira_datetime(getattr(history, "created", None))
                 if not since < history_created <= until:
@@ -647,6 +695,7 @@ class JiraService:
                     if item.field == "status":
                         events.append(JiraEvent(
                             id=f"status_{history.id}_{item.field}",
+                            issue_id=issue.id,
                             issue_key=issue.key,
                             issue_summary=issue.fields.summary,
                             issue_url=issue_url,
@@ -665,6 +714,7 @@ class JiraService:
                         )
                         events.append(JiraEvent(
                             id=f"assign_{history.id}_{item.field}",
+                            issue_id=issue.id,
                             issue_key=issue.key,
                             issue_summary=issue.fields.summary,
                             issue_url=issue_url,
@@ -679,7 +729,7 @@ class JiraService:
             # The next fetch must not keep the last expanded issue alive.
             del issue
         # Несколько changelog items одной записи могут дать тот же event ID.
-        unique_events = {(event.issue_key, event.id): event for event in events}
+        unique_events = {(event.issue_id, event.id): event for event in events}
         return sorted(unique_events.values(), key=lambda event: (event.timestamp, event.issue_key, event.id))
 
     @staticmethod
@@ -707,29 +757,35 @@ class JiraService:
             _remember_history_id(getattr(item, "id", None), seen_ids, context)
         return items
 
-    def _iter_comments(self, issue: Issue, limit: int) -> Iterator:
+    def _iter_comments(self, issue: Issue, limit: int, stop: threading.Event | None) -> Iterator:
         embedded = self._embedded_history(
             getattr(issue.fields, "comment", None), "comments", f"Comments for {issue.key}", limit
         )
         if embedded is not None:
             return iter(embedded)
-        return self._iter_offset_history(issue.key, "comment", "comments", limit=limit)
+        return self._iter_offset_history(issue.key, "comment", "comments", limit=limit, stop=stop)
 
-    def _iter_changelog(self, issue: Issue, limit: int) -> Iterator:
+    def _iter_changelog(self, issue: Issue, limit: int, stop: threading.Event | None) -> Iterator:
         embedded = self._embedded_history(
             getattr(issue, "changelog", None), "histories", f"Changelog for {issue.key}", limit
         )
         if embedded is not None:
             return iter(embedded)
         if getattr(self.client, "_is_cloud", False) is True:
-            return self._iter_offset_history(issue.key, "changelog", "values", limit=limit)
+            return self._iter_offset_history(issue.key, "changelog", "values", limit=limit, stop=stop)
         raise IncompleteJiraDataError(
             f"Changelog for {issue.key} is missing or incomplete "
             "and Jira Data Center has no supported continuation"
         )
 
     def _iter_offset_history(
-        self, issue_key: str, resource: str, items_key: str, *, limit: int
+        self,
+        issue_key: str,
+        resource: str,
+        items_key: str,
+        *,
+        limit: int,
+        stop: threading.Event | None = None,
     ) -> Iterator:
         """Stream history with the remaining poll budget as a hard cap."""
         client = self.client
@@ -748,6 +804,7 @@ class JiraService:
             context=context,
             page_limit=self.HISTORY_PAGE_LIMIT,
             result_limit=limit,
+            stop=stop,
         ):
             for raw in page:
                 if not isinstance(raw, dict):

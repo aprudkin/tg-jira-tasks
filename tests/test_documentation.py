@@ -1,6 +1,9 @@
 """Small regression checks for the README's code-backed reference tables and links."""
 
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -55,3 +58,20 @@ def test_documentation_local_links_resolve():
                 missing.append(f"{document_path.name}: {target}")
 
     assert missing == []
+
+
+def test_collection_does_not_migrate_inherited_state(tmp_path):
+    state = tmp_path / "legacy-state.json"
+    original = b'{"chat_id": 100, "interval_minutes": 30}\n'
+    state.write_bytes(original)
+
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "tests/test_documentation.py"],
+        cwd=ROOT,
+        env={**os.environ, "STATE_FILE": str(state)},
+        check=True,
+        capture_output=True,
+        timeout=10,
+    )
+
+    assert state.read_bytes() == original

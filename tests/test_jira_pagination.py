@@ -1,5 +1,7 @@
 """Контрактные тесты пагинации Jira Cloud/Data Center без сетевых запросов."""
+import asyncio
 from datetime import datetime, timedelta
+from threading import Event
 from unittest.mock import AsyncMock, MagicMock
 from weakref import ref
 
@@ -45,7 +47,7 @@ def _event_issue(*, comments, comment_total, histories, history_total):
     issue["key"] = "ABC-1"
     issue["fields"].update(
         created=BEFORE,
-        reporter={"name": "reporter", "displayName": "Reporter", "accountId": "reporter"},
+        creator={"name": "creator", "displayName": "Creator", "accountId": "acct-creator"},
         assignee={"displayName": "Assignee"},
         comment={"comments": comments, "startAt": 0, "total": comment_total},
     )
@@ -174,6 +176,34 @@ def _poll_service(client, state_path):
     return service, channel
 
 
+@pytest.mark.parametrize("cloud", [False, True])
+@pytest.mark.parametrize("mute_creator", [False, True])
+async def test_created_notification_is_attributed_to_creator(
+    state_path, monkeypatch, cloud, mute_creator
+):
+    monkeypatch.setattr(nots, "utc_now_naive", lambda: SINCE + timedelta(days=2))
+    issue = _event_issue(comments=[], comment_total=0, histories=[], history_total=0)
+    issue["fields"].update(
+        created=AFTER,
+        reporter={"name": "reporter", "displayName": "Reporter", "accountId": "acct-reporter"},
+    )
+    client = MagicMock()
+    client._is_cloud = cloud
+    client.current_user.return_value = "me"
+    client.search_issues.return_value = _dc_page([issue])
+    client.enhanced_search_issues.return_value = _cloud_page([issue])
+    service, _ = _poll_service(client, state_path)
+    user = "creator" if mute_creator else "reporter"
+    service._silent_users.add(f"acct-{user}" if cloud else user)
+
+    await service.check_now()
+
+    service._bot.send_message.assert_awaited_once()
+    sent = service._bot.send_message.await_args.kwargs
+    assert "От: Creator" in sent["text"]
+    assert sent["disable_notification"] is mute_creator
+
+
 @pytest.mark.parametrize("failure", ["network", "overlap", "changed-total", "cloud-missing-token"])
 async def test_incomplete_search_does_not_deliver_or_advance_cursor(state_path, monkeypatch, failure):
     monkeypatch.setattr(nots, "utc_now_naive", lambda: SINCE + timedelta(days=2))
@@ -260,7 +290,9 @@ def test_cloud_truncated_comments_and_changelog_continue_from_page_zero():
 
     events = service._get_events_since_sync(SINCE)
 
-    assert {event.id for event in events} == {"comment_c1", "comment_c2", "status_h1_status", "status_h2_status"}
+    assert {(event.issue_id, event.id) for event in events} == {
+        ("1", "comment_c1"), ("1", "comment_c2"), ("1", "status_h1_status"), ("1", "status_h2_status"),
+    }
     assert [(call.args[0], call.kwargs["params"]["startAt"]) for call in client._get_json.call_args_list] == [
         ("issue/ABC-1/comment", 0),
         ("issue/ABC-1/comment", 1),
@@ -437,3 +469,60 @@ async def test_poll_history_budget_stops_search_and_history_pagination(
     assert channel.last_check == SINCE
     assert state_path.read_bytes() == original
     service._bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("cloud", "pending_request"),
+    [(False, "search"), (True, "search"), (False, "comment"), (True, "changelog"), (True, "error")],
+)
+async def test_cancelled_poll_waits_for_request_and_skips_continuations(cloud, pending_request):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = Event()
+    client = MagicMock()
+    client._is_cloud = cloud
+    client.current_user.return_value = "me"
+    issue = _event_issue(
+        comments=[], comment_total=2 if pending_request == "comment" else 0,
+        histories=[], history_total=2 if pending_request == "changelog" else 0,
+    )
+
+    def block():
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5), "test did not release the Jira request"
+    is_search = pending_request in {"search", "error"}
+
+    def search(*_, **__):
+        if is_search:
+            block()
+            if pending_request == "error":
+                raise RuntimeError("Jira request failed after poll cancellation")
+        return _cloud_page([issue], next_token="next") if cloud else _dc_page([issue], total=2)
+
+    def history(path, params):
+        block()
+        assert path == f"issue/ABC-1/{pending_request}" and params["startAt"] == 0
+        rows = {"comments": [_comment("c1")]} if pending_request == "comment" else {
+            "values": [_history("h1")]
+        }
+        return {"startAt": 0, "total": 2, **rows}
+
+    search_method = client.enhanced_search_issues if cloud else client.search_issues
+    search_method.side_effect = search
+    client._get_json.side_effect = history
+    poll = asyncio.create_task(
+        _service(client).get_events_since(SINCE, until=SINCE + timedelta(days=2))
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        for _ in range(2):
+            poll.cancel()
+            await asyncio.sleep(0)
+            assert not poll.done()
+    finally:
+        release.set()
+        result, = await asyncio.wait_for(asyncio.gather(poll, return_exceptions=True), timeout=2)
+
+    assert isinstance(result, asyncio.CancelledError)
+    assert search_method.call_count == 1
+    assert client._get_json.call_count == (0 if is_search else 1)

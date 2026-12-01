@@ -49,6 +49,7 @@ PERSONAL = "__me__"
 
 # Первая проверка канала — через это число секунд после старта (не ждём полный интервал)
 FIRST_CHECK_DELAY_SECONDS = 5
+SECONDS_PER_MINUTE = 60
 
 # Палитра маркеров для авто-назначения каналам коллег без явного эмодзи
 MARKER_PALETTE = ["🔵", "🟢", "🟣", "🟠", "🔴", "🟡", "🟤", "⚫", "⚪"]
@@ -78,7 +79,7 @@ class Channel:
     user: str  # Jira-username, или PERSONAL для личного канала
     interval_minutes: int
     emoji: str | None = None  # маркер; None у личного канала
-    # Дедуп на канал: {issue_key: set(event_ids)}. Времена нужны для pruning replay-окна.
+    # Дедуп на канал: {id:<Jira issue ID>: set(event_ids)}. Старые корзины используют issue_key.
     processed_events: dict[str, set[str]] = field(default_factory=dict)
     processed_event_times: dict[str, dict[str, datetime]] = field(default_factory=dict)
     last_check: datetime | None = None
@@ -86,6 +87,12 @@ class Channel:
     # ограждает удаляемый канал, пока durable snapshot ещё записывается.
     check_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     active: bool = field(default=True, repr=False, compare=False)
+    interval_changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
+
+    def _publish_interval(self, interval_minutes: int) -> None:
+        if self.interval_minutes != interval_minutes:
+            self.interval_minutes = interval_minutes
+            self.interval_changed.set()
 
     @property
     def is_personal(self) -> bool:
@@ -620,7 +627,7 @@ class NotificationService:
                 def publish() -> None:
                     self._chat_id = chat_id
                     # Сохраняем identity: removal fencing сравнивает объект по `is`.
-                    existing.interval_minutes = new_interval
+                    existing._publish_interval(new_interval)
                     existing.emoji = new_emoji
 
                 await self._persist_lifecycle_state(
@@ -839,7 +846,7 @@ class NotificationService:
             )
 
             def publish() -> None:
-                channel.interval_minutes = interval_minutes
+                channel._publish_interval(interval_minutes)
 
             await self._persist_lifecycle_state(
                 self._chat_id, proposed_channels, set(self._silent_users), publish
@@ -962,22 +969,36 @@ class NotificationService:
 
     async def _channel_loop(self, channel: Channel) -> None:
         """Цикл проверки одного канала с ограниченным backoff после ошибок."""
-        sleep_secs = self._first_check_delay  # первая проверка вскоре после старта (не ждём полный интервал)
+        loop = asyncio.get_running_loop()
+        interval_started = loop.time()
+        sleep_secs: float | None = self._first_check_delay
         failure_count = 0
         last_heartbeat: float = 0.0
         while True:
             try:
-                await asyncio.sleep(sleep_secs)
-                sleep_secs = channel.interval_minutes * 60  # интервал читаем динамически
+                if sleep_secs is None:
+                    # Отсчитываем интервал от окончания последнего фонового опроса.
+                    # Смена настроек будит только обычное ожидание, не backoff.
+                    while True:
+                        channel.interval_changed.clear()
+                        deadline = interval_started + channel.interval_minutes * SECONDS_PER_MINUTE
+                        try:
+                            async with asyncio.timeout_at(deadline):
+                                await channel.interval_changed.wait()
+                        except TimeoutError:
+                            if not channel.interval_changed.is_set():
+                                break
+                else:
+                    await asyncio.sleep(sleep_secs)
 
-                now = asyncio.get_running_loop().time()
+                now = loop.time()
                 if now - last_heartbeat >= 3600:
                     logger.info("Channel %s alive (interval=%dm)", channel.user, channel.interval_minutes)
                     last_heartbeat = now
 
                 if await self._check_channel(channel):
                     failure_count = 0
-                    sleep_secs = channel.interval_minutes * 60
+                    sleep_secs = None
                 else:
                     failure_count += 1
                     sleep_secs = min(
@@ -985,6 +1006,7 @@ class NotificationService:
                         ERROR_RETRY_MAX_SECONDS,
                     )
                     logger.warning("Channel %s retry in %ss (failure %d)", channel.user, sleep_secs, failure_count)
+                interval_started = loop.time()
             except asyncio.CancelledError:
                 if (
                     self._stopping
@@ -998,6 +1020,8 @@ class NotificationService:
                 sleep_secs = self._first_check_delay
             except Exception:
                 logger.exception("Error in channel %s loop", channel.user)
+                interval_started = loop.time()
+                sleep_secs = None
 
     # ---- Проверка и отправка ---------------------------------------------
 
@@ -1046,8 +1070,7 @@ class NotificationService:
 
                 new_events = []
                 for event in events:
-                    bucket = channel.processed_events.setdefault(event.issue_key, set())
-                    if event.id not in bucket:
+                    if not self._event_confirmed(channel, event):
                         new_events.append(event)
 
                 if new_events:
@@ -1055,11 +1078,10 @@ class NotificationService:
                         self._chat_id, new_events, channel.emoji
                     )
                     for event in delivered:
-                        channel.processed_events[event.issue_key].add(event.id)
+                        key = f"id:{event.issue_id}"
+                        channel.processed_events.setdefault(key, set()).add(event.id)
                         # Время подтверждения, а не время Jira-события, задаёт retention.
-                        channel.processed_event_times.setdefault(event.issue_key, {})[
-                            event.id
-                        ] = window_end
+                        channel.processed_event_times.setdefault(key, {})[event.id] = window_end
                     if len(delivered) != len(new_events):
                         # Успехи сохраняем, cursor удерживаем: остальные вернутся из replay.
                         await self._save_state()
@@ -1092,6 +1114,30 @@ class NotificationService:
             except Exception:
                 logger.exception("Channel poll failed stage=delivery channel=%s cursor=%s", channel.user, channel.last_check)
                 return False
+
+    @staticmethod
+    def _event_confirmed(channel: Channel, event: JiraEvent) -> bool:
+        key = f"id:{event.issue_id}"
+        processed, times = channel.processed_events, channel.processed_event_times
+        if event.id in processed.get(key, ()):
+            return True
+
+        # Привязываем старое подтверждение к ID только при совпадении ключа
+        # и события: один лишь ключ в старом snapshot не содержит Jira issue ID.
+        legacy = processed.get(event.issue_key)
+        legacy_id = f"created_{event.issue_key}" if event.event_type == "created" else event.id
+        if not legacy or legacy_id not in legacy:
+            return False
+        legacy_times = times.get(event.issue_key)
+        confirmed_at = legacy_times.pop(legacy_id, channel.last_check) if legacy_times else channel.last_check
+        legacy.remove(legacy_id)
+        if not legacy:
+            del processed[event.issue_key]
+            times.pop(event.issue_key, None)
+        processed.setdefault(key, set()).add(event.id)
+        if confirmed_at is not None:
+            times.setdefault(key, {})[event.id] = confirmed_at
+        return True
 
     @staticmethod
     def _prune_processed_events(

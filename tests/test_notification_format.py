@@ -9,6 +9,7 @@ def _plain(content) -> str:
 
 def _event(event_type: str = "comment") -> JiraEvent:
     return JiraEvent(
+        issue_id="101",
         issue_key="X-1",
         issue_summary="summary",
         issue_url="https://jira.test/browse/X-1",
@@ -37,7 +38,7 @@ def test_format_event_unknown_type_falls_back_to_generic():
 
 def test_format_event_status_change_shows_arrow():
     event = JiraEvent(
-        issue_key="X-2", issue_summary="s", issue_url="u",
+        issue_id="102", issue_key="X-2", issue_summary="s", issue_url="u",
         event_type="status_change", author="a", author_id="ai",
         details="In Progress → Done", id="sid",
         to_status="Done",
@@ -63,6 +64,7 @@ def test_format_event_no_marker_by_default():
 
 def test_format_event_preserves_dynamic_html_as_text():
     event = JiraEvent(
+        issue_id="103",
         issue_key="X-3",
         issue_summary="Fix <component> & review",
         issue_url='https://jira.test/browse/X-3?x="quoted"&y=<tag>',

@@ -1,8 +1,11 @@
 """Контрактные тесты ограниченного подсчёта и пробы Jira Cloud/Data Center."""
 
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from jira import JIRA
+from requests import Response
 
 from bot.services.jira import IncompleteJiraDataError, JiraService, JiraStats
 
@@ -28,16 +31,53 @@ def _raw_issue(index: int) -> dict[str, str]:
 def test_data_center_count_uses_single_minimal_request(total, issues):
     client = MagicMock()
     client._is_cloud = False
-    client.search_issues.return_value = {"issues": issues, "total": total}
+    client._get_json.return_value = {"issues": issues, "total": total}
 
     assert _service(client)._count_issues("project = ABC") == total
 
-    client.search_issues.assert_called_once_with(
-        "project = ABC",
-        maxResults=1,
-        fields=[],
-        json_result=True,
+    client._get_json.assert_called_once_with(
+        "search",
+        params={
+            "jql": "project = ABC", "startAt": 0, "maxResults": 1,
+            "fields": "key", "validateQuery": True,
+        },
     )
+
+
+@pytest.mark.parametrize("probe", [False, True])
+def test_data_center_sample_sends_minimal_fields_in_one_prepared_request(monkeypatch, probe):
+    requests = []
+
+    def send(request, **_):
+        requests.append(request)
+        response = Response()
+        response.status_code = 200
+        response._content = b'{"issues":[],"startAt":0,"total":0}'
+        return response
+
+    client = JIRA(
+        server="https://jira.example.test", options={"check_update": False}, get_server_info=False
+    )
+    try:
+        monkeypatch.setattr(client._session, "send", send)
+        service = _service(client)
+        if probe:
+            assert service._has_visible_assigned_tasks_sync("jdoe") is False
+            jql = 'assignee = "jdoe"'
+        else:
+            assert service._count_issues("project = ABC") == 0
+            jql = "project = ABC"
+    finally:
+        client.close()
+
+    request, = requests
+    assert request.method == "GET"
+    url = urlsplit(request.url)
+    assert url.path == "/rest/api/2/search"
+    assert parse_qs(url.query) == {
+        "jql": [jql], "startAt": ["0"], "maxResults": ["1"],
+        "fields": ["key"], "validateQuery": ["True"],
+    }
 
 
 @pytest.mark.parametrize("total", [0, 1, 1001])
@@ -109,21 +149,21 @@ def test_data_center_count_rejects_missing_or_invalid_total():
     service = _service(client)
 
     for total in (None, True, -1):
-        client.search_issues.return_value = {"issues": [], "total": total}
+        client._get_json.return_value = {"issues": [], "total": total}
         with pytest.raises(IncompleteJiraDataError, match="invalid total"):
             service._count_issues("project = ABC")
 
 
-@pytest.mark.parametrize(("is_cloud", "method_name"), [(False, "search_issues"), (True, "enhanced_search_issues")])
-def test_visibility_probe_uses_one_minimal_request(is_cloud, method_name):
+def test_cloud_visibility_probe_uses_one_minimal_request():
     client = MagicMock()
-    client._is_cloud = is_cloud
-    method = getattr(client, method_name)
-    method.return_value = {"issues": [_raw_issue(1)], "nextPageToken": "ignored"}
+    client._is_cloud = True
+    client.enhanced_search_issues.return_value = {
+        "issues": [_raw_issue(1)], "isLast": False, "nextPageToken": "unused",
+    }
 
     assert _service(client)._has_visible_assigned_tasks_sync("jdoe") is True
 
-    method.assert_called_once_with(
+    client.enhanced_search_issues.assert_called_once_with(
         'assignee = "jdoe"',
         maxResults=1,
         fields=[],
@@ -131,7 +171,39 @@ def test_visibility_probe_uses_one_minimal_request(is_cloud, method_name):
     )
 
 
-@pytest.mark.parametrize(("is_cloud", "method_name"), [(False, "search_issues"), (True, "enhanced_search_issues")])
+@pytest.mark.parametrize(
+    ("is_cloud", "metadata", "proved_empty"),
+    [
+        (False, {"startAt": 0, "total": 0}, True),
+        (False, {"startAt": False, "total": 0}, False),
+        (False, {"startAt": 0, "total": False}, False),
+        (False, {"startAt": 0, "total": 1}, False),
+        (False, {"startAt": 1, "total": 0}, False),
+        (False, {"startAt": 0, "total": 0, "isLast": False}, False),
+        (False, {"startAt": 0}, False),
+        (True, {"isLast": True}, True),
+        (True, {"isLast": True, "nextPageToken": "contradiction"}, False),
+        (True, {"isLast": False, "nextPageToken": "continuation"}, False),
+        (True, {"isLast": False}, False),
+        (True, {}, False),
+    ],
+)
+def test_visibility_probe_requires_proof_for_an_empty_result(is_cloud, metadata, proved_empty):
+    client = MagicMock()
+    client._is_cloud = is_cloud
+    method = client.enhanced_search_issues if is_cloud else client._get_json
+    method.return_value = {"issues": [], **metadata}
+    service = _service(client)
+
+    if proved_empty:
+        assert service._has_visible_assigned_tasks_sync("jdoe") is False
+    else:
+        with pytest.raises(IncompleteJiraDataError, match="did not confirm an empty result"):
+            service._has_visible_assigned_tasks_sync("jdoe")
+    assert method.call_count == 1
+
+
+@pytest.mark.parametrize(("is_cloud", "method_name"), [(False, "_get_json"), (True, "enhanced_search_issues")])
 def test_count_and_probe_propagate_rate_limit_without_partial_result(is_cloud, method_name):
     client = MagicMock()
     client._is_cloud = is_cloud

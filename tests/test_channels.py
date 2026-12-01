@@ -20,7 +20,7 @@ def svc(state_path, fake_jira):
 
 def _evt(issue_key: str, event_id: str) -> JiraEvent:
     return JiraEvent(
-        issue_key=issue_key, issue_summary="s", issue_url=f"u/{issue_key}",
+        issue_id="101", issue_key=issue_key, issue_summary="s", issue_url=f"u/{issue_key}",
         event_type="comment", author="bob", author_id="bob", details="d", id=event_id,
     )
 
@@ -360,8 +360,8 @@ async def test_shared_issue_notifies_each_channel_independently(state_path, fake
 
     # Дедуп на канал → отправлено дважды, каждый канал завёл свой ID независимо
     assert s._bot.send_message.await_count == 2
-    assert "comment_1" in s._channels[nots.PERSONAL].processed_events["ABC-1"]
-    assert "comment_1" in s._channels["jdoe"].processed_events["ABC-1"]
+    assert "comment_1" in s._channels[nots.PERSONAL].processed_events["id:101"]
+    assert "comment_1" in s._channels["jdoe"].processed_events["id:101"]
     # Уведомление канала коллеги несёт его маркер
     last_text = s._bot.send_message.await_args.kwargs["text"]
     assert "🔵" in last_text

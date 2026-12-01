@@ -37,6 +37,7 @@ def _issue(*, assignee=None, assignee_to=None):
             "summary": "sum",
             "status": {"name": "In Progress"},
             "created": BEFORE,
+            "creator": {"name": "me", "displayName": "Creator", "accountId": "acct-me"},
             "reporter": {"name": "rep", "displayName": "Rep", "accountId": "rep"},
             "assignee": assignee,
             "comment": {"comments": [], "startAt": 0, "total": 0},
@@ -51,8 +52,9 @@ def _mock_client(monkeypatch, issues, *, cloud=False):
     client._options = {}
     client._session = None
     captured = {}
-    def fake_search(jql, *, startAt=0, **_):
+    def fake_search(jql, *, startAt=0, fields, **_):
         captured["jql"] = jql
+        captured["fields"] = fields
         if cloud:
             return {"issues": issues, "isLast": True}
         return {"issues": issues, "startAt": startAt, "total": len(issues)}
@@ -73,6 +75,50 @@ async def test_personal_scope_covers_assignee_reporter_watcher(monkeypatch):
     assert "watcher = currentUser()" in jql
 
 
+@pytest.mark.parametrize("cloud", [False, True])
+async def test_creation_uses_creator_identity_and_survives_issue_key_change(monkeypatch, cloud):
+    issue = _issue()
+    issue["fields"]["created"] = AFTER
+    captured = _mock_client(monkeypatch, [issue], cloud=cloud)
+    until = datetime(2026, 1, 3)
+
+    event, = await jira_service.get_events_since(SINCE, until=until)
+    assert "reporter = currentUser()" in captured["jql"]
+    assert "creator" in captured["fields"] and "reporter" not in captured["fields"]
+    assert event.event_type == "created"
+    assert event.author == "Creator"
+    assert event.author_id == await jira_service.get_current_user()
+    assert event.issue_id == "1"
+    assert event.id == "created_1"
+
+    issue["key"] = "MOVED-1"
+    moved_event, = await jira_service.get_events_since(SINCE, until=until)
+    assert (moved_event.issue_id, moved_event.id) == (event.issue_id, event.id)
+    assert moved_event.issue_key == "MOVED-1"
+    assert moved_event.issue_url.endswith("/browse/MOVED-1")
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+async def test_byme_uses_creator_and_still_requires_another_assignee(monkeypatch, cloud):
+    captured = _mock_client(monkeypatch, [], cloud=cloud)
+
+    await jira_service.get_tasks_created_by_me()
+
+    assert "creator = currentUser() AND assignee != currentUser()" in captured["jql"]
+    assert "reporter" not in captured["jql"]
+    assert "IS EMPTY" not in captured["jql"]
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+async def test_watching_includes_unassigned_issues(monkeypatch, cloud):
+    captured = _mock_client(monkeypatch, [_issue()], cloud=cloud)
+
+    task, = await jira_service.get_watching_tasks()
+
+    assert task.assignee is None
+    assert "watcher = currentUser() AND (assignee != currentUser() OR assignee IS EMPTY)" in captured["jql"]
+
+
 @pytest.mark.parametrize(
     "cloud, target, assignee, canonical_id",
     [
@@ -91,7 +137,7 @@ async def test_colleague_scope_and_assigned_event_use_the_correct_identity(
     assert f'assignee = "{target}"' in jql
     assert "reporter" not in jql
     assert "watcher" not in jql
-    assert any(e.event_type == "assigned" for e in events)
+    assert [(e.issue_id, e.event_type) for e in events] == [("1", "assigned")]
 
 
 @pytest.mark.parametrize("destination", ["someone-else", "jdoe", None])

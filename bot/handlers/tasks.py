@@ -461,19 +461,12 @@ async def cmd_untrack(message: Message, command: CommandObject) -> None:
 
 @router.message(Command("tracks"))
 async def cmd_tracks(message: Message) -> None:
-    """Обработчик /tracks - список активных каналов слежения за коллегами."""
+    """Обработчик /tracks - список активных каналов слежения."""
     if not notification_service.is_subscribed_chat(message.chat.id):
         await message.answer(SUBSCRIBED_CHAT_ONLY_MESSAGE)
         return
 
     channels = notification_service.list_channels()
-    colleagues = [c for c in channels if not c.is_personal]
-    if not colleagues:
-        await _answer_chunked(
-            message, "Нет отслеживаемых коллег.\nДобавить: /track <jira-user> [эмодзи] [интервал]"
-        )
-        return
-
     lines: list[Text | str] = [Bold("Отслеживаемые каналы:"), ""]
     for channel in channels:
         if channel.is_personal:
@@ -488,6 +481,8 @@ async def cmd_tracks(message: Message) -> None:
                     f" — интервал {channel.interval_minutes} мин, проверен {last} UTC",
                 )
             )
+    if not any(not channel.is_personal for channel in channels):
+        lines.extend(["", "Нет отслеживаемых коллег.\nДобавить: /track <jira-user> [эмодзи] [интервал]"])
     await _answer_chunked(message, join_text(lines))
 
 
